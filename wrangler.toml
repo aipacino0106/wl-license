@@ -1,0 +1,14 @@
+name = "wl-license"
+main = "src/worker.js"
+compatibility_date = "2024-09-01"
+
+# 密钥库存储。用「一键 Deploy」部署时，Cloudflare 会引导你创建这个 KV 并自动填入 id；
+# 若手动部署，请把下面的 id 换成你创建的 KV 命名空间 id。
+kv_namespaces = [
+  { binding = "LIC", id = "REPLACE_WITH_KV_ID" }
+]
+
+# 两个密钥请「不要」写在这里（会进仓库被看到）。
+# 部署后在 Cloudflare 后台 → 你的 Worker → Settings → Variables and Secrets 里添加为 Secret：
+#   ADMIN_PASS    = 你的管理密码（进管理后台用）
+#   TOKEN_SECRET  = 一长串随机字符（令牌签名用，越长越好，设一次别改）
