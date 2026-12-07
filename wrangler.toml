@@ -5,7 +5,7 @@ compatibility_date = "2024-09-01"
 # 密钥库存储。用「一键 Deploy」部署时，Cloudflare 会引导你创建这个 KV 并自动填入 id；
 # 若手动部署，请把下面的 id 换成你创建的 KV 命名空间 id。
 kv_namespaces = [
-  { binding = "LIC", id = "REPLACE_WITH_KV_ID" }
+  { binding = "LIC", id = "81e4f56880dd4f4cba69d72a66c70d7b" }
 ]
 
 # 两个密钥请「不要」写在这里（会进仓库被看到）。
