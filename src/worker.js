@@ -155,6 +155,7 @@ export default {
       if(p==='/loader') return TXT(LOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
+      if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req); }
       if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); return tvRoute(p,url); }
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
@@ -657,4 +658,22 @@ async function tvRoute(p,url){
     if(p==='/tv/f')return J({ok:1,r:await tvCache('f|'+(url.searchParams.get('q')||'').toLowerCase(),600000,()=>tvFind(url.searchParams.get('q')))});
     return J({ok:0,err:'not found'},404);
   }catch(e){return J({ok:0,err:String(e&&e.message||e)},502);}
+}
+
+// ======================= Gate 私有接口转发（自动记账用，只读）=======================
+// 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
+// 只允许下列 GET 查询接口；不存储、不记录任何请求内容
+const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
+async function gateRelay(req){
+  const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store'};
+  if(req.method!=='POST') return new Response(JSON.stringify({err:'method'}),{status:405,headers:H});
+  let b; try{ b=JSON.parse(await req.text()); }catch(e){ return new Response(JSON.stringify({err:'bad body'}),{status:400,headers:H}); }
+  const p=String(b.p||''), q=String(b.q||'');
+  if(!GATE_OK.has(p)) return new Response(JSON.stringify({err:'不允许的接口 '+p}),{status:403,headers:H});
+  if(!/^[\w.%=&\-!,:]*$/.test(q)||q.length>500) return new Response(JSON.stringify({err:'参数不合法'}),{status:400,headers:H});
+  if(!/^[0-9a-f]{16,64}$/i.test(b.k||'')||!/^[0-9a-f]{128}$/i.test(b.s||'')||!/^\d{10}$/.test(b.t||'')) return new Response(JSON.stringify({err:'签名参数不合法'}),{status:400,headers:H});
+  try{
+    const r=await fetch('https://api.gateio.ws'+p+(q?'?'+q:''),{headers:{KEY:b.k,SIGN:b.s,Timestamp:b.t,Accept:'application/json','Content-Type':'application/json'}});
+    return new Response(await r.text(),{status:r.status,headers:H});
+  }catch(e){ return new Response(JSON.stringify({err:'服务器连不上 Gate：'+(e&&e.message||e)}),{status:502,headers:H}); }
 }
