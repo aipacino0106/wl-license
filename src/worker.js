@@ -663,7 +663,7 @@ async function tvRoute(p,url){
 // ======================= Gate 私有接口转发（自动记账用，只读）=======================
 // 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
-const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/earn/uni/lends','/api/v4/unified/accounts','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/options/account_book','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
+const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/earn/uni/lends','/api/v4/unified/accounts','/api/v4/futures/usdt/positions','/api/v4/futures/usdt/position_close','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/options/account_book','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
 async function gateRelay(req){
   const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store'};
   if(req.method!=='POST') return new Response(JSON.stringify({err:'method'}),{status:405,headers:H});
