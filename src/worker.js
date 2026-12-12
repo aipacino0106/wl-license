@@ -155,6 +155,7 @@ export default {
       if(p==='/loader') return TXT(LOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
+      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); return tvRoute(p,url); }
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
   }
@@ -553,4 +554,107 @@ function mobileRoute(p, url){
   if(p === '/m/manifest.webmanifest') return H(M_MANIFEST, 'application/manifest+json', 'public, max-age=3600');
   const ic = p.slice(3); if(M_ICONS[ic]) return H(b64bytes(M_ICONS[ic]), 'image/png', 'public, max-age=86400');
   return null;
+}
+
+// ======================= TradingView 行情（自选「TV」标签用）=======================
+// 浏览器不能直接连 TradingView 的行情推送（需要 tradingview.com 的来源头），由本服务器代连：
+//   /tv/q?s=TVC:GOLD,TVC:SILVER        → 最新价 / 涨跌 / 名称 / 小数位
+//   /tv/k?s=TVC:GOLD&r=5&n=1000        → K 线（r：1 5 15 30 60 240 1D 1W）
+//   /tv/f?q=xtiusd                     → 品种搜索
+// 每次请求临时建一条连接，拿到数据即断开；同一 Worker 实例内做短时缓存，减少重复连接。
+const TV_WS='https://data.tradingview.com/socket.io/websocket?from=chart%2F&type=chart';
+const TV_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const TV_FIELDS=['lp','ch','chp','description','local_description','short_name','exchange','original_name','pricescale','minmov','type','currency_code','lp_time','volume','high_price','low_price','open_price','prev_close_price','current_session','update_mode'];
+const TV_RES={'1':1,'3':1,'5':1,'15':1,'30':1,'45':1,'60':1,'120':1,'180':1,'240':1,'480':1,'1D':1,'1W':1,'1M':1};
+const TVC=new Map();
+const tvCache=(k,ms,fn)=>{const h=TVC.get(k);if(h&&Date.now()-h.at<ms)return h.p;const p=fn();TVC.set(k,{at:Date.now(),p});p.catch(()=>TVC.delete(k));if(TVC.size>400)TVC.delete(TVC.keys().next().value);return p;};
+const tvPack=o=>{const s=typeof o==='string'?o:JSON.stringify(o);return '~m~'+s.length+'~m~'+s;};
+const tvSplit=d=>String(d).split(/~m~\d+~m~/).filter(Boolean);
+const tvRid=p=>p+'_'+Math.random().toString(36).slice(2,14);
+async function tvOpen(){
+  if(globalThis.__TV_OPEN) return globalThis.__TV_OPEN();
+  const r=await fetch(TV_WS,{headers:{Upgrade:'websocket',Origin:'https://www.tradingview.com','User-Agent':TV_UA}});
+  const ws=r.webSocket; if(!ws) throw new Error('TradingView 连接失败（HTTP '+r.status+'）');
+  ws.accept(); return ws;
+}
+// 建一条连接跑一个会话：onMsg(消息) 返回非 undefined 即结束；超时返回 onTimeout()
+async function tvSession(start,onMsg,onTimeout,ms){
+  const ws=await tvOpen();
+  return new Promise((res,rej)=>{
+    let done=false;const fin=(f,v)=>{if(done)return;done=true;clearTimeout(t);try{ws.close();}catch(e){}f(v);};
+    const t=setTimeout(()=>{try{fin(res,onTimeout());}catch(e){fin(rej,e);}},ms||8000);
+    const send=o=>{try{ws.send(tvPack(o));}catch(e){}};
+    ws.addEventListener('message',ev=>{
+      for(const body of tvSplit(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data))){
+        if(body.startsWith('~h~')){try{ws.send(tvPack(body));}catch(e){}continue;}
+        let m;try{m=JSON.parse(body);}catch(e){continue;}
+        if(!m||!m.m)continue;
+        if(m.m==='critical_error'||m.m==='protocol_error'){fin(rej,new Error('TradingView：'+JSON.stringify(m.p||'').slice(0,160)));return;}
+        let v;try{v=onMsg(m);}catch(e){fin(rej,e);return;}
+        if(v!==undefined){fin(res,v);return;}
+      }
+    });
+    ws.addEventListener('close',()=>{try{fin(res,onTimeout());}catch(e){fin(rej,e);}});
+    ws.addEventListener('error',()=>fin(rej,new Error('TradingView 连接中断')));
+    send({m:'set_auth_token',p:['unauthorized_user_token']});
+    start(send);
+  });
+}
+const tvSym=s=>String(s||'').trim().toUpperCase().replace(/[^A-Z0-9:._!&\-]/g,'');
+function tvQuote(v){
+  if(!v)return null;
+  return {lp:v.lp,ch:v.ch,chp:v.chp,d:v.local_description||v.description||'',de:v.description||'',sn:v.short_name||'',ex:v.exchange||'',ty:v.type||'',ps:v.pricescale||0,mm:v.minmov||1,cur:v.currency_code||'',t:v.lp_time||0,vol:v.volume,hi:v.high_price,lo:v.low_price,op:v.open_price,pc:v.prev_close_price,ss:v.current_session||''};
+}
+async function tvQuotes(list){
+  const syms=[...new Set(list.map(tvSym).filter(Boolean))].slice(0,40); if(!syms.length) return {};
+  const out={},acc={},fin=new Set(),qs=tvRid('qs');
+  const ready=()=>syms.every(s=>fin.has(s));
+  const build=()=>{syms.forEach(s=>{if(acc[s])out[s]=acc[s].err?{err:acc[s].err}:tvQuote(acc[s]);});return out;};
+  return tvSession(send=>{
+    send({m:'quote_create_session',p:[qs]});
+    send({m:'quote_set_fields',p:[qs,...TV_FIELDS]});
+    send({m:'quote_add_symbols',p:[qs,...syms]});
+  },m=>{
+    if(m.m==='qsd'){const d=m.p&&m.p[1];if(!d||!d.n)return;const k=d.n;
+      if(d.s==='error'){acc[k]={err:(d.v&&d.v.error)||d.errmsg||'品种不存在'};fin.add(k);}
+      else{acc[k]=Object.assign(acc[k]||{},d.v||{});}
+      if(ready())return build();}
+    if(m.m==='quote_completed'){const k=m.p&&m.p[1];if(k){fin.add(k);if(acc[k]&&acc[k].lp===undefined&&!acc[k].err)acc[k].err=acc[k].err||'暂无报价';}if(ready())return build();}
+  },build,7000);
+}
+async function tvBars(sym,res,n){
+  sym=tvSym(sym); if(!sym) throw new Error('缺少品种');
+  if(!TV_RES[res]) throw new Error('不支持的周期 '+res);
+  n=Math.max(2,Math.min(5000,n|0||300));
+  const cs=tvRid('cs'),bars=new Map();let info=null;
+  const pack=()=>({s:sym,info,b:[...bars.values()].sort((a,b)=>a[0]-b[0])});
+  return tvSession(send=>{
+    send({m:'chart_create_session',p:[cs,'']});
+    send({m:'resolve_symbol',p:[cs,'sds_sym_1','='+JSON.stringify({symbol:sym,adjustment:'splits'})]});
+    send({m:'create_series',p:[cs,'sds_1','s1','sds_sym_1',res,n,'']});
+  },m=>{
+    if(m.m==='symbol_error') throw new Error('品种不存在：'+sym);
+    if(m.m==='series_error') throw new Error('K 线获取失败：'+JSON.stringify(m.p||'').slice(0,120));
+    if(m.m==='symbol_resolved'){const x=m.p&&m.p[2]||{};info={d:x.local_description||x.description||'',de:x.description||'',ex:x.exchange||'',ty:x.type||'',ps:x.pricescale||0,mm:x.minmov||1,tz:x.timezone||'',cur:x.currency_code||'',sn:x.name||''};}
+    if(m.m==='timescale_update'||m.m==='du'){const o=m.p&&m.p[1]&&m.p[1].sds_1;if(o&&Array.isArray(o.s))o.s.forEach(r=>{const v=r&&r.v;if(Array.isArray(v)&&v.length>=5)bars.set(v[0],[v[0],v[1],v[2],v[3],v[4],v[5]||0]);});}
+    if(m.m==='series_completed')return pack();
+  },()=>{if(bars.size)return pack();throw new Error('TradingView 超时没有返回 K 线');},9000);
+}
+async function tvFind(q){
+  q=String(q||'').trim().slice(0,40); if(!q) return [];
+  const u='https://symbol-search.tradingview.com/symbol_search/v3/?text='+encodeURIComponent(q)+'&hl=0&exchange=&lang=zh&search_type=undefined&domain=production&sort_by_country=US';
+  const r=globalThis.__TV_SEARCH?await globalThis.__TV_SEARCH(u):await fetch(u,{headers:{Origin:'https://www.tradingview.com',Referer:'https://www.tradingview.com/','User-Agent':TV_UA}});
+  if(!r.ok) throw new Error('TradingView 搜索失败（HTTP '+r.status+'）');
+  const j=await r.json(),L=Array.isArray(j)?j:(j&&j.symbols)||[];
+  const strip=s=>String(s||'').replace(/<\/?em>/g,'');
+  return L.slice(0,30).map(x=>{const s=strip(x.symbol),ex=x.prefix||x.exchange||(x.source2&&x.source2.id)||'';return {id:(ex?ex+':':'')+s,s,ex:x.exchange||ex,d:strip(x.description),ty:x.type||'',cur:x.currency_code||''};});
+}
+async function tvRoute(p,url){
+  const J=(o,st)=>new Response(JSON.stringify(o),{status:st||200,headers:{'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store'}});
+  try{
+    if(p==='/tv/q'){const L=(url.searchParams.get('s')||'').split(',').map(tvSym).filter(Boolean).sort();return J({ok:1,d:await tvCache('q|'+L.join(','),1500,()=>tvQuotes(L))});}
+    if(p==='/tv/k'){const s=tvSym(url.searchParams.get('s')),r=url.searchParams.get('r')||'60',n=+url.searchParams.get('n')||300;return J(Object.assign({ok:1},await tvCache('k|'+s+'|'+r+'|'+n,n<=5?2500:15000,()=>tvBars(s,r,n))));}
+    if(p==='/tv/f')return J({ok:1,r:await tvCache('f|'+(url.searchParams.get('q')||'').toLowerCase(),600000,()=>tvFind(url.searchParams.get('q')))});
+    return J({ok:0,err:'not found'},404);
+  }catch(e){return J({ok:0,err:String(e&&e.message||e)},502);}
 }
