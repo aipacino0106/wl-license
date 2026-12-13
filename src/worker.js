@@ -699,7 +699,7 @@ async function tvRoute(p,url){
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
 const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/earn/uni/lends','/api/v4/unified/accounts','/api/v4/futures/usdt/positions','/api/v4/futures/usdt/position_close','/api/v4/spot/account_book','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/options/account_book','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
 async function gateRelay(req){
-  const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store'};
+  const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store','x-now':String(Date.now()),'access-control-expose-headers':'x-now'};
   if(req.method!=='POST') return new Response(JSON.stringify({err:'method'}),{status:405,headers:H});
   let b; try{ b=JSON.parse(await req.text()); }catch(e){ return new Response(JSON.stringify({err:'bad body'}),{status:400,headers:H}); }
   const p=String(b.p||''), q=String(b.q||'');
