@@ -30,6 +30,19 @@ const TXT = (body,ct='text/html;charset=utf-8') => new Response(body,{headers:{'
 
 // 密钥记录：同时写入 KV 元数据，管理后台列表一次 list 就能拿到全部记录，不再逐条读取
 const putRec = (env, key, rec) => env.LIC.put('k:'+key, JSON.stringify(rec), {metadata: rec});
+
+// ---- 访问次数限制（防暴力猜验证码 / 管理密码、防别人拿本服务器当 Gate 代理刷请求）----
+// 计数放在本节点内存（不占数据库写入额度）；只有真正触发锁定时才写一条 KV 记录，让其他节点也一起锁住
+const RL = new Map();
+function rlHit(k, max, winMs){ const now = Date.now(); let e = RL.get(k); if(!e || now - e.t0 > winMs){ e = {t0: now, n: 0}; RL.set(k, e); } e.n++; if(RL.size > 5000){ for(const [x, v] of RL) if(now - v.t0 > 3600e3) RL.delete(x); } return e.n > max ? Math.ceil((e.t0 + winMs - now) / 1000) : 0; }
+function rlPeek(k, winMs){ const e = RL.get(k); return e && Date.now() - e.t0 <= winMs ? e.n : 0; }
+function rlReset(k){ RL.delete(k); }
+const ipOf = req => req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || 'x';
+const TOO = (sec, what) => new Response(JSON.stringify({ok:false, err:(what || '请求太频繁') + '，请 ' + (sec >= 120 ? Math.ceil(sec / 60) + ' 分钟' : sec + ' 秒') + '后再试', label:'TOO_MANY_REQUESTS', retry:sec}), {status:429, headers:{'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','retry-after':String(sec),'cache-control':'no-store'}});
+async function lockGet(env, id){ const m = RL.get('lk:'+id); if(m && m.until > Date.now()) return Math.ceil((m.until - Date.now()) / 1000); try{ const v = await env.LIC.get('rl:'+id, {cacheTtl: 60}); if(v && +v > Date.now()){ RL.set('lk:'+id, {t0: Date.now(), n: 0, until: +v}); return Math.ceil((+v - Date.now()) / 1000); } }catch(e){} return 0; }
+async function lockSet(env, id, ms){ const until = Date.now() + ms; RL.set('lk:'+id, {t0: Date.now(), n: 0, until}); try{ await env.LIC.put('rl:'+id, String(until), {expirationTtl: Math.max(60, Math.ceil(ms / 1000) + 5)}); }catch(e){} }
+// 失败计数：窗口内失败满 max 次就锁定 lockMs（只在锁定那一刻写一次 KV）
+async function failHit(env, id, max, winMs, lockMs){ const n = rlHit('f:'+id, 1e9, winMs); if(n === 0 && rlPeek('f:'+id, winMs) >= max){ rlReset('f:'+id); await lockSet(env, id, lockMs); return Math.ceil(lockMs / 1000); } return 0; }
 async function loadKey(env,key){
   const raw = await env.LIC.get('k:'+key); if(!raw) return {rec:null,state:'missing'};
   const rec = JSON.parse(raw);
@@ -61,16 +74,19 @@ async function appReply(env, key, have, ch){
   return out;
 }
 
-async function handleAuth(env,body){
+async function handleAuth(env,body,req){
   const {key,device,code,have}=body||{}, ch=chOf(body&&body.ch);
   if(!key||!device) return J({ok:false,err:'缺少参数'},400);
+  { const w = rlHit('auth-ip:'+ipOf(req), 20, 600e3); if(w) return TOO(w, '登录尝试太频繁'); }
+  { const l = await lockGet(env, 'auth:'+key); if(l) return TOO(l, '这个密钥验证码连续输错太多次，已临时锁定'); }
   const {rec,state}=await loadKey(env,key);
   if(state==='missing') return J({ok:false,err:'密钥无效或已被删除'},403);
   if(state==='revoked') return J({ok:false,err:'密钥已被吊销'},403);
   if(state==='expired') return J({ok:false,err:'密钥已到期'},403);
   if(chOf(rec.ch)!==ch) return J({ok:false,err:'这是'+CHS[chOf(rec.ch)]+'的密钥，不能在'+CHS[ch]+'使用'},403);
   if(rec.device && rec.device!==device) return J({ok:false,err:'该密钥已在其他设备激活，无法在本设备使用'},403);
-  if(!await totpVerify(rec.secret,code)) return J({ok:false,err:'谷歌验证码错误'},403);
+  if(!await totpVerify(rec.secret,code)){ const l = await failHit(env, 'auth:'+key, 5, 900e3, 900e3); if(l) return TOO(l, '谷歌验证码连续输错 5 次，这个密钥已临时锁定'); return J({ok:false,err:'谷歌验证码错误（连续输错 5 次会锁定 15 分钟）'},403); }
+  rlReset('f:auth:'+key);
   if(!rec.device){ rec.device=device; rec.activated=Date.now(); rec.exp = DUR[rec.dur] ? rec.activated + DUR[rec.dur]*1000 : 0; await putRec(env,key,rec); }
   const texp=Date.now()+(ch==='m'?SESSION_MS_M:SESSION_MS);
   const token=await signToken({key,device,ch,exp:texp}, env.TOKEN_SECRET);
@@ -147,6 +163,7 @@ async function handleSync(env,action,body){
   const t = await verifyToken(body.token, env.TOKEN_SECRET);
   if(!t) return J({ok:false,auth:true,err:'授权登录已过期，重新打开软件输入验证码后会自动继续同步'},401);
   const sid = String(body.sid||''); if(!/^[a-f0-9]{32}$/.test(sid)) return J({ok:false,err:'同步编号格式不对'},400);
+  { const w = action === 'put' ? rlHit('syp:'+sid, 60, 3600e3) : rlHit('syg:'+sid, 600, 3600e3); if(w) return TOO(w, '同步太频繁'); }
   const k = 'sy:'+sid, cur = await env.LIC.getWithMetadata(k), meta = cur && cur.metadata || null;
   if(action==='get'){
     if(!meta) return J({ok:true,v:0});
@@ -174,21 +191,23 @@ export default {
     if(req.method==='OPTIONS') return J({ok:true});
     const readJSON = async () => { try{ return await req.json(); }catch(e){ return {}; } };
     try{
-      if(p==='/api/auth'&&req.method==='POST') return handleAuth(env,await readJSON());
-      if(p==='/api/session'&&req.method==='POST') return handleSession(env,await readJSON());
-      if(p==='/api/app'&&req.method==='GET') return handleApp(env,url);
+      if(p==='/api/auth'&&req.method==='POST') return handleAuth(env,await readJSON(),req);
+      if(p==='/api/session'&&req.method==='POST'){ const w = rlHit('ses:'+ipOf(req), 240, 3600e3); if(w) return TOO(w); return handleSession(env,await readJSON()); }
+      if(p==='/api/app'&&req.method==='GET'){ const w = rlHit('app:'+ipOf(req), 60, 3600e3); if(w) return TOO(w); return handleApp(env,url); }
       if(p.startsWith('/api/sync/')&&req.method==='POST') return handleSync(env,p.slice('/api/sync/'.length),await readJSON());
       if(p.startsWith('/api/admin/')&&req.method==='POST'){
         if(!env.ADMIN_PASS) return J({ok:false,err:'服务器还没设置管理密码：请在 Cloudflare 的 Runtime variables and secrets 里添加 ADMIN_PASS'},500);
-        if(req.headers.get('x-admin-pass')!==env.ADMIN_PASS) return J({ok:false,err:'管理密码错误'},401);
+        { const ip = ipOf(req), l = await lockGet(env, 'adm:'+ip); if(l) return TOO(l, '管理密码连续输错太多次，已临时锁定');
+          if(req.headers.get('x-admin-pass')!==env.ADMIN_PASS){ const L = await failHit(env, 'adm:'+ip, 5, 900e3, 900e3); if(L) return TOO(L, '管理密码连续输错 5 次，已锁定'); return J({ok:false,err:'管理密码错误（连续输错 5 次会锁定 15 分钟）'},401); }
+          rlReset('f:adm:'+ip); }
         return handleAdmin(env,p.slice('/api/admin/'.length),await readJSON());
       }
       if(p==='/admin'||p==='/') return TXT(ADMIN_HTML.replace('__ORIGIN__',url.origin));
       if(p==='/loader') return TXT(LOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
-      if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req); }
-      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); return tvRoute(p,url); }
+      if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
+      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 180, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
   }
@@ -698,11 +717,14 @@ async function tvRoute(p,url){
 // 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
 const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/earn/uni/lends','/api/v4/unified/accounts','/api/v4/futures/usdt/positions','/api/v4/futures/usdt/position_close','/api/v4/spot/account_book','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/options/account_book','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
-async function gateRelay(req){
+async function gateRelay(req, env){
   const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store','x-now':String(Date.now()),'access-control-expose-headers':'x-now'};
   if(req.method!=='POST') return new Response(JSON.stringify({err:'method'}),{status:405,headers:H});
   let b; try{ b=JSON.parse(await req.text()); }catch(e){ return new Response(JSON.stringify({err:'bad body'}),{status:400,headers:H}); }
   const p=String(b.p||''), q=String(b.q||'');
+  // 访问次数限制：带授权令牌的（新版软件）每个授权每分钟 240 次；不带令牌的（旧版或陌生人）每个 IP 每分钟 30 次
+  { let who = null; if(b.tk && env){ const t = await verifyToken(b.tk, env.TOKEN_SECRET); if(t) who = 'g:' + t.key; }
+    const w = who ? rlHit(who, 240, 60e3) : rlHit('gip:' + ipOf(req), 30, 60e3); if(w) return TOO(w, 'Gate 请求太频繁'); }
   if(!GATE_OK.has(p)) return new Response(JSON.stringify({err:'不允许的接口 '+p}),{status:403,headers:H});
   if(!/^[\w.%=&\-!,:]*$/.test(q)||q.length>500) return new Response(JSON.stringify({err:'参数不合法'}),{status:400,headers:H});
   if(!/^[0-9a-f]{16,64}$/i.test(b.k||'')||!/^[0-9a-f]{128}$/i.test(b.s||'')||!/^\d{10}$/.test(b.t||'')) return new Response(JSON.stringify({err:'签名参数不合法'}),{status:400,headers:H});
