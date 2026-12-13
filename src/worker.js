@@ -118,9 +118,13 @@ async function handleAdmin(env,action,body){
   if(action==='revoke') return edit(rec => { rec.revoked=!!body.on; });
   if(action==='unbind') return edit(rec => { rec.device=null; rec.activated=null; rec.exp=null; });
   if(action==='upload'){
-    const app=String(body.app||''); if(app.length<100) return J({ok:false,err:'文件内容不对'},400);
+    let app=String(body.app||''); if(app.length<100) return J({ok:false,err:'文件内容不对'},400);
     const ch = chOf(body.ch), old = await readMeta(env,true,ch), id = Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-    const entry = {id, label:String(body.ver||new Date().toISOString().slice(0,16)), len:app.length, at:Date.now()};
+    const notes = String(body.notes||'').replace(/\r/g,'').trim().slice(0,2000);
+    const entry = {id, label:String(body.ver||new Date().toISOString().slice(0,16)), len:app.length, at:Date.now(), notes};
+    // 版本信息写进程序：用户打开新版本时弹出更新说明（没写说明就不弹）
+    const rel = '<script>window.__WL_REL='+JSON.stringify({id, ver:entry.label, notes, at:entry.at}).replace(/</g,'\\u003c')+';</script>';
+    app = /<head[^>]*>/i.test(app) ? app.replace(/<head[^>]*>/i, m => m + rel) : rel + app;
     await env.LIC.put(bodyKey(id), app);
     const hist = old ? old.hist : [], curOld = old && hist.find(h => h.id === old.cur);
     const keep = [entry, ...(curOld ? [curOld] : []), ...hist.filter(h => h !== curOld)].slice(0,5);
@@ -266,9 +270,11 @@ table{width:100%;border-collapse:collapse;margin-top:6px;font-size:12.5px}th,td{
 
   <h2>应用版本（上传新版本后，用户下次打开自动更新；电脑版、手机版各保留最近 5 个版本，可一键回滚）</h2>
   <div class="card"><div class="mini" style="margin-bottom:8px;color:#e6e8ec;font-weight:600">电脑版</div><div class="row"><input id="file_pc" type="file" accept=".html,text/html" style="flex:1"><button id="upbtn_pc" onclick="upload('pc')">上传电脑版</button></div>
+    <textarea id="notes_pc" rows="3" placeholder="更新说明（可选）：用户打开新版本时会弹窗显示，例如「新增盈亏日历；修复双币利息显示」。不填就不弹窗。" style="width:100%;margin-top:8px;box-sizing:border-box;resize:vertical;font:inherit;font-size:13px;padding:8px 10px;border-radius:8px;border:1px solid #2a2f3a;background:#0f1218;color:#e6e8ec"></textarea>
     <div class="mini" id="vinfo_pc" style="margin-top:10px"></div>
     <table id="vtbl_pc" style="margin-top:6px"><tbody></tbody></table></div>
   <div class="card"><div class="mini" style="margin-bottom:8px;color:#e6e8ec;font-weight:600">手机版 <span class="mini" style="font-weight:400;margin-left:8px">手机入口：<span class="mono" id="murl" style="user-select:all"></span>（用 Safari 打开后「添加到主屏幕」）</span></div><div class="row"><input id="file_m" type="file" accept=".html,text/html" style="flex:1"><button id="upbtn_m" onclick="upload('m')">上传手机版</button></div>
+    <textarea id="notes_m" rows="3" placeholder="更新说明（可选）：手机版目前不弹窗，只记录在版本列表里。" style="width:100%;margin-top:8px;box-sizing:border-box;resize:vertical;font:inherit;font-size:13px;padding:8px 10px;border-radius:8px;border:1px solid #2a2f3a;background:#0f1218;color:#e6e8ec"></textarea>
     <div class="mini" id="vinfo_m" style="margin-top:10px"></div>
     <table id="vtbl_m" style="margin-top:6px"><tbody></tbody></table></div>
 
@@ -296,7 +302,7 @@ function renderVer(ch,m){
   if(!m){vi.innerHTML='<span class=warn>尚未上传'+(ch==='m'?'手机版':'电脑版')+'应用，'+(ch==='m'?'手机用户':'用户')+'登录后会打不开。</span>';return;}
   const cur=m.hist.find(h=>h.id===m.cur); vi.innerHTML='当前版本：<b>'+esc(cur?cur.label:'—')+'</b>'+(cur&&cur.len?'（'+(cur.len/1024|0)+' KB）':'')+'　·　上传或切换后约 1–2 分钟内生效';
   m.hist.forEach(h=>{const tr=document.createElement('tr');const isCur=h.id===m.cur;
-    tr.innerHTML='<td>'+esc(h.label)+'</td><td class=mini>'+(h.len?(h.len/1024|0)+' KB':'')+'</td><td class=mini>'+fmt(h.at)+'</td><td>'+(isCur?'<span class="tag cur">当前</span>':'')+'</td><td></td>';
+    tr.innerHTML='<td>'+esc(h.label)+(h.notes?'<div class=mini style="white-space:pre-wrap;max-width:420px;margin-top:2px">'+esc(h.notes)+'</div>':'')+'</td><td class=mini>'+(h.len?(h.len/1024|0)+' KB':'')+'</td><td class=mini>'+fmt(h.at)+'</td><td>'+(isCur?'<span class="tag cur">当前</span>':'')+'</td><td></td>';
     if(!isCur){const b=document.createElement('button');b.className='act';b.textContent='回滚到这个版本';b.onclick=async()=>{if(confirm('所有'+(ch==='m'?'手机':'电脑')+'用户下次打开时将使用「'+h.label+'」，确定吗？')){const x=await api('setver',{id:h.id,ch});if(!x.ok)alert(x.err);list();}};tr.lastChild.appendChild(b);}
     vt.appendChild(tr);});
 }
@@ -316,7 +322,7 @@ function render(r){
     tb.appendChild(tr);});
 }
 async function upload(ch){const f=document.getElementById('file_'+ch).files[0];if(!f){alert('请选择 HTML 文件');return;}const btn=document.getElementById('upbtn_'+ch);const t0=btn.textContent;btn.disabled=true;btn.textContent='上传中…';
-  try{const app=await f.text();const ver=f.name.replace(/\.html$/i,'');const r=await api('upload',{app,ver,ch});if(r.ok){alert('已上传'+(ch==='m'?'手机版':'电脑版')+'新版本，用户下次打开自动更新');list();}else alert(r.err);}
+  try{const app=await f.text();const ver=f.name.replace(/\.html$/i,'');const ne=document.getElementById('notes_'+ch),notes=ne?ne.value:'';const r=await api('upload',{app,ver,ch,notes});if(r.ok){if(ne)ne.value='';alert('已上传'+(ch==='m'?'手机版':'电脑版')+'新版本，用户下次打开自动更新');list();}else alert(r.err);}
   finally{btn.disabled=false;btn.textContent=t0;}}
 document.addEventListener('DOMContentLoaded',()=>{const e=document.getElementById('murl');if(e)e.textContent=SERVER+'/m/';});
 function dlm(){fetch(SERVER+'/mloader').then(r=>r.text()).then(t=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'text/html'}));a.download='index.html';a.click();});}
