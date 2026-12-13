@@ -139,6 +139,33 @@ async function handleAdmin(env,action,body){
   }
   return J({ok:false,err:'未知操作'},400);
 }
+// ===== 双端数据同步：设备上先加密再上传，服务器只存密文（看不到内容）。按配对码派生的同步编号存一份，带版本号防止互相覆盖 =====
+const SYNC_MAX = 8*1024*1024;
+const sha256hex = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2,'0')).join('');
+async function handleSync(env,action,body){
+  body = body || {};
+  const t = await verifyToken(body.token, env.TOKEN_SECRET);
+  if(!t) return J({ok:false,auth:true,err:'授权登录已过期，重新打开软件输入验证码后会自动继续同步'},401);
+  const sid = String(body.sid||''); if(!/^[a-f0-9]{32}$/.test(sid)) return J({ok:false,err:'同步编号格式不对'},400);
+  const k = 'sy:'+sid, cur = await env.LIC.getWithMetadata(k), meta = cur && cur.metadata || null;
+  if(action==='get'){
+    if(!meta) return J({ok:true,v:0});
+    if(+body.have === meta.v) return J({ok:true,v:meta.v,at:meta.at,dev:meta.dev,same:true});
+    return J({ok:true,v:meta.v,at:meta.at,dev:meta.dev,data:cur.value});
+  }
+  const wh = await sha256hex('w|'+String(body.wt||''));
+  if(meta && meta.wh !== wh) return J({ok:false,err:'配对码不匹配，无法写入'},403);
+  if(action==='put'){
+    const data = String(body.data||''); if(data.length < 20) return J({ok:false,err:'数据为空'},400);
+    if(data.length > SYNC_MAX) return J({ok:false,err:'数据超过 8 MB，无法同步'},413);
+    const base = +body.base || 0; if(meta && base !== meta.v) return J({ok:false,conflict:true,v:meta.v},409);
+    const v = (meta ? meta.v : 0) + 1, m = {v, at:Date.now(), wh, size:data.length, dev:String(body.dev||'').slice(0,24)};
+    await env.LIC.put(k, data, {metadata:m});
+    return J({ok:true,v,at:m.at});
+  }
+  if(action==='del'){ if(meta) await env.LIC.delete(k); return J({ok:true}); }
+  return J({ok:false,err:'未知操作'},400);
+}
 const otpUrl = (key,rec) => `otpauth://totp/${encodeURIComponent('看盘')}:${encodeURIComponent(rec.label||key)}?secret=${rec.secret}&issuer=${encodeURIComponent('看盘')}&period=30&digits=6`;
 
 export default {
@@ -150,6 +177,7 @@ export default {
       if(p==='/api/auth'&&req.method==='POST') return handleAuth(env,await readJSON());
       if(p==='/api/session'&&req.method==='POST') return handleSession(env,await readJSON());
       if(p==='/api/app'&&req.method==='GET') return handleApp(env,url);
+      if(p.startsWith('/api/sync/')&&req.method==='POST') return handleSync(env,p.slice('/api/sync/'.length),await readJSON());
       if(p.startsWith('/api/admin/')&&req.method==='POST'){
         if(!env.ADMIN_PASS) return J({ok:false,err:'服务器还没设置管理密码：请在 Cloudflare 的 Runtime variables and secrets 里添加 ADMIN_PASS'},500);
         if(req.headers.get('x-admin-pass')!==env.ADMIN_PASS) return J({ok:false,err:'管理密码错误'},401);
