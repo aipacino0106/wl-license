@@ -192,7 +192,7 @@ export default {
     const readJSON = async () => { try{ return await req.json(); }catch(e){ return {}; } };
     try{
       if(p==='/api/auth'&&req.method==='POST') return handleAuth(env,await readJSON(),req);
-      if(p==='/api/session'&&req.method==='POST'){ const w = rlHit('ses:'+ipOf(req), 240, 3600e3); if(w) return TOO(w); return handleSession(env,await readJSON()); }
+      if(p==='/api/session'&&req.method==='POST'){ const w = rlHit('ses:'+ipOf(req), 600, 3600e3); if(w) return TOO(w); return handleSession(env,await readJSON()); }
       if(p==='/api/app'&&req.method==='GET'){ const w = rlHit('app:'+ipOf(req), 60, 3600e3); if(w) return TOO(w); return handleApp(env,url); }
       if(p.startsWith('/api/sync/')&&req.method==='POST') return handleSync(env,p.slice('/api/sync/'.length),await readJSON());
       if(p.startsWith('/api/admin/')&&req.method==='POST'){
@@ -207,7 +207,7 @@ export default {
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
-      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 180, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }
+      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
   }
@@ -722,9 +722,9 @@ async function gateRelay(req, env){
   if(req.method!=='POST') return new Response(JSON.stringify({err:'method'}),{status:405,headers:H});
   let b; try{ b=JSON.parse(await req.text()); }catch(e){ return new Response(JSON.stringify({err:'bad body'}),{status:400,headers:H}); }
   const p=String(b.p||''), q=String(b.q||'');
-  // 访问次数限制：带授权令牌的（新版软件）每个授权每分钟 240 次；不带令牌的（旧版或陌生人）每个 IP 每分钟 30 次
+  // 访问次数限制：带授权令牌的（新版软件）每个授权每分钟 240 次；不带令牌的（旧版或陌生人）每个 IP 每分钟 120 次
   { let who = null; if(b.tk && env){ const t = await verifyToken(b.tk, env.TOKEN_SECRET); if(t) who = 'g:' + t.key; }
-    const w = who ? rlHit(who, 240, 60e3) : rlHit('gip:' + ipOf(req), 30, 60e3); if(w) return TOO(w, 'Gate 请求太频繁'); }
+    const w = who ? rlHit(who, 240, 60e3) : rlHit('gip:' + ipOf(req), 120, 60e3); if(w) return TOO(w, 'Gate 请求太频繁'); }
   if(!GATE_OK.has(p)) return new Response(JSON.stringify({err:'不允许的接口 '+p}),{status:403,headers:H});
   if(!/^[\w.%=&\-!,:]*$/.test(q)||q.length>500) return new Response(JSON.stringify({err:'参数不合法'}),{status:400,headers:H});
   if(!/^[0-9a-f]{16,64}$/i.test(b.k||'')||!/^[0-9a-f]{128}$/i.test(b.s||'')||!/^\d{10}$/.test(b.t||'')) return new Response(JSON.stringify({err:'签名参数不合法'}),{status:400,headers:H});
