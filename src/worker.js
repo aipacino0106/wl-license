@@ -775,6 +775,7 @@ async function tvRoute(p,url){
 // 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
 // 研报 AI 撰写转发：只允许下列服务商；请求体限 300 KB；不记录、不保存 Key
+const CF_AI_MODELS=['@cf/deepseek-ai/deepseek-v4.1-flash-1214','@cf/deepseek-ai/deepseek-v4.1-flash-1017','@cf/zai-org/glm-5.3-flash','@cf/qwen/qwen3.8-27b','@cf/zai-org/glm-4.7-flash','@cf/openai/gpt-oss-120b','@cf/meta/llama-3.3-70b-instruct-fp8-fast'];
 const AI_HOST={zhipu:'https://open.bigmodel.cn/api/paas/v4/chat/completions',deepseek:'https://api.deepseek.com/chat/completions',qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',moonshot:'https://api.moonshot.cn/v1/chat/completions',openai:'https://api.openai.com/v1/chat/completions',claude:'https://api.anthropic.com/v1/messages'};
 async function aiRelay(req, env){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, E=(m,c)=>new Response(JSON.stringify({err:m}),{status:c,headers:H});
@@ -784,12 +785,19 @@ async function aiRelay(req, env){
   if(b&&b.prov==='cf'){
     if(!env.AI) return E('服务器还没开启 Workers AI：在 wrangler.toml 末尾加上 [ai] 和 binding = "AI" 两行后重新部署',501);
     { const dk='aicf:'+new Date().toISOString().slice(0,10); let n=0; try{ n=+(await env.LIC.get(dk))||0; }catch(e){} if(n>=60) return E('Workers AI：今天的调用次数已达服务器上限（60 次），明天再试',429); try{ await env.LIC.put(dk,String(n+1),{expirationTtl:172800}); }catch(e){} }   // 每天最多 60 次，防止被他人刷用额度
-    const q=b.body||{}, model=String(q.model||'@cf/deepseek-ai/deepseek-v4-flash-0731'); if(!/^@cf\//.test(model)) return E('Workers AI 模型名要以 @cf/ 开头',400);
-    try{ const r=await env.AI.run(model,{messages:q.messages||[],max_tokens:Math.min(8000,+q.max_tokens||2500),temperature:q.temperature===undefined?0.4:+q.temperature});
-      let t=r&&(r.response!==undefined?r.response:r.choices&&r.choices[0]&&r.choices[0].message?r.choices[0].message.content:r.result&&r.result.response); if(t&&typeof t==='object') t=JSON.stringify(t);
-      t=String(t||'').replace(/<think>[\s\S]*?<\/think>/g,'').trim(); if(!t) return E('Workers AI 没有返回内容',502);
-      return new Response(JSON.stringify({choices:[{message:{content:t}}]}),{headers:H}); }
-    catch(e){ const m=String(e&&e.message||e); return E('Workers AI：'+(/neuron|quota|limit|exceed|4006/i.test(m)?'今天的免费额度已用完（每天 UTC 0 点 / 北京时间 8 点重置）':m),/neuron|quota|limit|exceed|4006/i.test(m)?429:502); }
+    // 模型会被 Cloudflare 下线：用户没指定模型时按下面顺序自动找第一个能用的；指定的模型下线了也自动往下换
+    const q=b.body||{}, want=String(q.model||''); if(want&&!/^@cf\//.test(want)) return E('Workers AI 模型名要以 @cf/ 开头',400);
+    const list=[...new Set([want].concat(CF_AI_MODELS).filter(Boolean))], tried=[];
+    for(const model of list){
+      try{ const r=await env.AI.run(model,{messages:q.messages||[],max_tokens:Math.min(8000,+q.max_tokens||2500),temperature:q.temperature===undefined?0.4:+q.temperature});
+        let t=r&&(r.response!==undefined?r.response:r.choices&&r.choices[0]&&r.choices[0].message?r.choices[0].message.content:r.result&&r.result.response); if(t&&typeof t==='object') t=JSON.stringify(t);
+        t=String(t||'').replace(/<think>[\s\S]*?<\/think>/g,'').trim(); if(!t){ tried.push(model+'：空结果'); continue; }
+        return new Response(JSON.stringify({choices:[{message:{content:t}}],model}),{headers:H}); }
+      catch(e){ const m=String(e&&e.message||e);
+        if(/neuron|quota|exceed|4006|daily/i.test(m)) return E('今天的免费额度已用完（北京时间 8 点重置）',429);
+        tried.push(model.replace('@cf/','')+'：'+m.slice(0,80)); if(/deprecat|5028|5007|no such model|not found|invalid model/i.test(m)) continue; if(tried.length>=3) break; }
+    }
+    return E('没有可用的模型（'+tried.join('；').slice(0,300)+'）',502);
   }
   const u=AI_HOST[b&&b.prov]; if(!u) return E('不支持的服务商',400); if(!b.key||typeof b.key!=='string'||!b.body||typeof b.body!=='object') return E('缺少 Key 或请求内容',400);
   const h=b.prov==='claude'?{'content-type':'application/json','x-api-key':b.key,'anthropic-version':'2023-06-01'}:{'content-type':'application/json','authorization':'Bearer '+b.key};
