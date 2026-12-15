@@ -207,7 +207,7 @@ export default {
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
-      if(p.startsWith('/tv/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
+      if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
   }
@@ -657,7 +657,7 @@ async function tvSession(start,onMsg,onTimeout,ms){
 const tvSym=s=>String(s||'').trim().toUpperCase().replace(/[^A-Z0-9:._!&\-]/g,'');
 function tvQuote(v){
   if(!v)return null;
-  return {lp:v.lp,ch:v.ch,chp:v.chp,d:v.local_description||v.description||'',de:v.description||'',sn:v.short_name||'',ex:v.exchange||'',ty:v.type||'',ps:v.pricescale||0,mm:v.minmov||1,cur:v.currency_code||'',t:v.lp_time||0,vol:v.volume,hi:v.high_price,lo:v.low_price,op:v.open_price,pc:v.prev_close_price,ss:v.current_session||''};
+  return {lp:v.lp,ch:v.ch,chp:v.chp,d:v.local_description||v.description||'',de:v.description||'',sn:v.short_name||'',ex:v.exchange||'',ty:v.type||'',ps:v.pricescale||0,mm:v.minmov||1,cur:v.currency_code||'',t:v.lp_time||0,vol:v.volume,hi:v.high_price,lo:v.low_price,op:v.open_price,pc:v.prev_close_price,ss:v.current_session||'',um:v.update_mode||''};   // v362：update_mode（streaming=实时，delayed_streaming_900=延迟 15 分钟等）给数据源检测用
 }
 async function tvQuotes(list){
   const syms=[...new Set(list.map(tvSym).filter(Boolean))].slice(0,40); if(!syms.length) return {};
@@ -703,11 +703,68 @@ async function tvFind(q){
   const strip=s=>String(s||'').replace(/<\/?em>/g,'');
   return L.slice(0,30).map(x=>{const s=strip(x.symbol),ex=x.prefix||x.exchange||(x.source2&&x.source2.id)||'';return {id:(ex?ex+':':'')+s,s,ex:x.exchange||ex,d:strip(x.description),ty:x.type||'',cur:x.currency_code||''};});
 }
+
+// ======================= v362：国内期货（新浪期货）——TradingView 不提供上期所 / 大商所 / 广期所，改从新浪取 =======================
+//   /cn/q?s=SHFE:AU1!,DCE:LH1!         → 报价，格式与 /tv/q 相同（lp ch chp t ss …）
+//   /cn/k?s=SHFE:AU1!&r=5&n=300         → K 线，格式与 /tv/k 相同（b: [[t秒, o, h, l, c, v]]）
+// 代码换算：交易所:品种1! → 新浪连续合约「品种0」（AU0 / LH0 / FG0 / LC0 …）。新浪接口要带 finance.sina.com.cn 的 Referer，浏览器带不了，所以经这里中转。
+const SINA_H={Referer:'https://finance.sina.com.cn/',ua:'Mozilla/5.0'};
+const cnCode=id=>{const m=String(id||'').toUpperCase().match(/^(?:[A-Z]+:)?([A-Z]{1,3})(?:1!|0)?$/);return m?m[1]+'0':'';};
+const CN_PS={AU:100,AG:1,LH:1,JM:10,FG:1,SA:1,LC:1,PS:1,CU:1,AL:1,ZN:1,RB:1,I:10,SC:10,M:1,Y:1,P:1,TA:1,MA:1,SR:1,CF:1};   // 价格小数位（100 = 两位）
+const bjT=(d,t)=>Date.parse(d+'T'+t+'+08:00');
+async function sinaText(u){const r=await fetch(u,{headers:{Referer:SINA_H.Referer,'User-Agent':TV_UA}});if(!r.ok)throw new Error('新浪行情返回 HTTP '+r.status);return new TextDecoder('utf-8',{fatal:false}).decode(await r.arrayBuffer());}
+async function cnQuotes(ids){
+  const map={};ids.forEach(id=>{const c=cnCode(id);if(c)(map[c]=map[c]||[]).push(id);});
+  const codes=Object.keys(map);if(!codes.length)return {};
+  const txt=await sinaText('https://hq.sinajs.cn/list='+codes.map(c=>'nf_'+c).join(','));
+  const out={},now=Date.now();
+  txt.split(/;\s*\n?/).forEach(line=>{
+    const m=line.match(/hq_str_nf_([A-Z]+0)="([^"]*)"/);if(!m||!map[m[1]])return;
+    const f=m[2].split(','),ids2=map[m[1]];
+    if(f.length<15||!(+f[8]>0)){ids2.forEach(id=>out[id]={err:'新浪暂无该品种行情'});return;}
+    const hms=String(f[1]||'').padStart(6,'0'),date=/^\d{4}-\d{2}-\d{2}$/.test(f[17]||'')?f[17]:new Date(now+8*3600e3).toISOString().slice(0,10);
+    let t=bjT(date,hms.slice(0,2)+':'+hms.slice(2,4)+':'+hms.slice(4,6));if(!isFinite(t)||t>now+3600e3)t=now;
+    const lp=+f[8],pre=+f[10]>0?+f[10]:+f[5]>0?+f[5]:lp,ch=lp-pre;
+    const q={lp,ch:+ch.toFixed(6),chp:pre?+(ch/pre*100).toFixed(4):0,d:'',de:'',sn:m[1].replace(/0$/,''),ex:'',ty:'futures',ps:CN_PS[m[1].replace(/0$/,'')]||1,mm:1,cur:'CNY',t:Math.floor(t/1000),vol:+f[14]||0,hi:+f[3]||lp,lo:+f[4]||lp,op:+f[2]||lp,pc:pre,oi:+f[13]||0,ss:now-t<180e3?'market':'out_of_session',um:'streaming'};
+    ids2.forEach(id=>{out[id]=Object.assign({},q,{ex:String(id).split(':')[0]});});
+  });
+  ids.forEach(id=>{if(!out[id])out[id]={err:cnCode(id)?'新浪暂无该品种行情':'代码无法识别'};});
+  return out;
+}
+// 新浪 K 线：分钟线 getFewMinLine（type=1/5/15/30/60，时间是这根的结束时间）、日线 getDailyKLine；其它周期由这些合成
+function sinaArr(txt){const a=txt.indexOf('['),b=txt.lastIndexOf(']');if(a<0||b<a)return [];try{return JSON.parse(txt.slice(a,b+1));}catch(e){return [];}}
+async function sinaMin(code,type){
+  const L=sinaArr(await sinaText('https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_'+code+'=/InnerFuturesNewService.getFewMinLine?symbol='+code+'&type='+type));
+  return L.map(x=>{const t=Date.parse(String(x.d).replace(' ','T')+'+08:00')/1000-type*60;return [t,+x.o,+x.h,+x.l,+x.c,+x.v||0];}).filter(b=>isFinite(b[0])&&b[4]>0);
+}
+async function sinaDay(code){
+  const L=sinaArr(await sinaText('https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_'+code+'=/InnerFuturesNewService.getDailyKLine?symbol='+code));
+  return L.map(x=>[Date.parse(String(x.d).slice(0,10)+'T00:00:00+08:00')/1000,+x.o,+x.h,+x.l,+x.c,+x.v||0]).filter(b=>isFinite(b[0])&&b[4]>0);
+}
+function aggBars(B,key){const out=[];let cur=null,k0=null;B.forEach(b=>{const k=key(b[0]);if(k!==k0){if(cur)out.push(cur);cur=[k,b[1],b[2],b[3],b[4],b[5]];k0=k;}else{cur[2]=Math.max(cur[2],b[2]);cur[3]=Math.min(cur[3],b[3]);cur[4]=b[4];cur[5]+=b[5];}});if(cur)out.push(cur);return out;}
+async function cnBars(id,r,n){
+  const code=cnCode(id);if(!code)throw new Error('代码无法识别：'+id);
+  const BJ=8*3600,bucket=sec=>t=>Math.floor((t+BJ)/sec)*sec-BJ;
+  let b;
+  if(r==='1'){b=await sinaMin(code,1);if(!b.length)b=await sinaMin(code,5);}
+  else if(r==='3')b=aggBars(await sinaMin(code,1),bucket(180));
+  else if(['5','15','30','60'].includes(r))b=await sinaMin(code,+r);
+  else if(r==='45')b=aggBars(await sinaMin(code,15),bucket(2700));
+  else if(['120','180','240','480'].includes(r))b=aggBars(await sinaMin(code,60),bucket(+r*60));
+  else if(r==='1D')b=await sinaDay(code);
+  else if(r==='1W')b=aggBars(await sinaDay(code),t=>{const d=new Date((t+BJ)*1000),wd=(d.getUTCDay()+6)%7;return t-wd*86400;});
+  else if(r==='1M')b=aggBars(await sinaDay(code),t=>{const d=new Date((t+BJ)*1000);return Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1)/1000-BJ;});
+  else throw new Error('不支持的周期：'+r);
+  if(!b.length)throw new Error('新浪暂无 '+code+' 的 K 线');
+  return {s:id,info:{sn:code.replace(/0$/,''),ex:String(id).split(':')[0],ty:'futures',cur:'CNY',ps:CN_PS[code.replace(/0$/,'')]||1},b:b.slice(-Math.max(2,Math.min(5000,n||300)))};
+}
 async function tvRoute(p,url){
   const J=(o,st)=>new Response(JSON.stringify(o),{status:st||200,headers:{'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store'}});
   try{
     if(p==='/tv/q'){const L=(url.searchParams.get('s')||'').split(',').map(tvSym).filter(Boolean).sort();return J({ok:1,d:await tvCache('q|'+L.join(','),1500,()=>tvQuotes(L))});}
     if(p==='/tv/k'){const s=tvSym(url.searchParams.get('s')),r=url.searchParams.get('r')||'60',n=+url.searchParams.get('n')||300;return J(Object.assign({ok:1},await tvCache('k|'+s+'|'+r+'|'+n,n<=5?2500:15000,()=>tvBars(s,r,n))));}
+    if(p==='/cn/q'){const L=(url.searchParams.get('s')||'').split(',').map(x=>x.trim()).filter(Boolean).slice(0,40).sort();return J({ok:1,src:'sina',d:await tvCache('cq|'+L.join(','),1500,()=>cnQuotes(L))});}
+    if(p==='/cn/k'){const s=String(url.searchParams.get('s')||'').trim(),r=url.searchParams.get('r')||'60',n=+url.searchParams.get('n')||300;return J(Object.assign({ok:1,src:'sina'},await tvCache('ck|'+s+'|'+r+'|'+n,n<=5?2500:15000,()=>cnBars(s,r,n))));}
     if(p==='/tv/f')return J({ok:1,r:await tvCache('f|'+(url.searchParams.get('q')||'').toLowerCase(),600000,()=>tvFind(url.searchParams.get('q')))});
     return J({ok:0,err:'not found'},404);
   }catch(e){return J({ok:0,err:String(e&&e.message||e)},502);}
