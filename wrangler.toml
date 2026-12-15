@@ -12,3 +12,6 @@ kv_namespaces = [
 # 部署后在 Cloudflare 后台 → 你的 Worker → Settings → Variables and Secrets 里添加为 Secret：
 #   ADMIN_PASS    = 你的管理密码（进管理后台用）
 #   TOKEN_SECRET  = 一长串随机字符（令牌签名用，越长越好，设一次别改）
+
+[ai]
+binding = "AI"
