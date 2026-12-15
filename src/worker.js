@@ -207,6 +207,7 @@ export default {
       if(p==='/mloader') return TXT(MLOADER_HTML.replace(/__SERVER__/g,url.origin));
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
+      if(p==='/ai'&&req.method==='POST'){ const w = rlHit('ai:'+ipOf(req), 120, 3600e3); if(w) return TOO(w); return aiRelay(req, env); }   // 研报「AI 撰写」：转发到白名单里的 AI 服务商（Key 由用户本机提供，服务器不保存）
       if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
@@ -773,6 +774,28 @@ async function tvRoute(p,url){
 // ======================= Gate 私有接口转发（自动记账用，只读）=======================
 // 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
+// 研报 AI 撰写转发：只允许下列服务商；请求体限 300 KB；不记录、不保存 Key
+const AI_HOST={zhipu:'https://open.bigmodel.cn/api/paas/v4/chat/completions',deepseek:'https://api.deepseek.com/chat/completions',qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',moonshot:'https://api.moonshot.cn/v1/chat/completions',openai:'https://api.openai.com/v1/chat/completions',claude:'https://api.anthropic.com/v1/messages'};
+async function aiRelay(req, env){
+  const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, E=(m,c)=>new Response(JSON.stringify({err:m}),{status:c,headers:H});
+  const txt=await req.text(); if(txt.length>300000) return E('请求太大',413);
+  let b; try{ b=JSON.parse(txt); }catch(e){ return E('请求格式错误',400); }
+  // Cloudflare Workers AI：用本账号每天的免费额度，不需要 Key（wrangler.toml 里要有 [ai] binding = "AI"）
+  if(b&&b.prov==='cf'){
+    if(!env.AI) return E('服务器还没开启 Workers AI：在 wrangler.toml 末尾加上 [ai] 和 binding = "AI" 两行后重新部署',501);
+    { const dk='aicf:'+new Date().toISOString().slice(0,10); let n=0; try{ n=+(await env.LIC.get(dk))||0; }catch(e){} if(n>=60) return E('Workers AI：今天的调用次数已达服务器上限（60 次），明天再试',429); try{ await env.LIC.put(dk,String(n+1),{expirationTtl:172800}); }catch(e){} }   // 每天最多 60 次，防止被他人刷用额度
+    const q=b.body||{}, model=String(q.model||'@cf/deepseek-ai/deepseek-v4-flash-0731'); if(!/^@cf\//.test(model)) return E('Workers AI 模型名要以 @cf/ 开头',400);
+    try{ const r=await env.AI.run(model,{messages:q.messages||[],max_tokens:Math.min(8000,+q.max_tokens||2500),temperature:q.temperature===undefined?0.4:+q.temperature});
+      let t=r&&(r.response!==undefined?r.response:r.choices&&r.choices[0]&&r.choices[0].message?r.choices[0].message.content:r.result&&r.result.response); if(t&&typeof t==='object') t=JSON.stringify(t);
+      t=String(t||'').replace(/<think>[\s\S]*?<\/think>/g,'').trim(); if(!t) return E('Workers AI 没有返回内容',502);
+      return new Response(JSON.stringify({choices:[{message:{content:t}}]}),{headers:H}); }
+    catch(e){ const m=String(e&&e.message||e); return E('Workers AI：'+(/neuron|quota|limit|exceed|4006/i.test(m)?'今天的免费额度已用完（每天 UTC 0 点 / 北京时间 8 点重置）':m),/neuron|quota|limit|exceed|4006/i.test(m)?429:502); }
+  }
+  const u=AI_HOST[b&&b.prov]; if(!u) return E('不支持的服务商',400); if(!b.key||typeof b.key!=='string'||!b.body||typeof b.body!=='object') return E('缺少 Key 或请求内容',400);
+  const h=b.prov==='claude'?{'content-type':'application/json','x-api-key':b.key,'anthropic-version':'2023-06-01'}:{'content-type':'application/json','authorization':'Bearer '+b.key};
+  let r; try{ r=await fetch(u,{method:'POST',headers:h,body:JSON.stringify(b.body)}); }catch(e){ return E('连接服务商失败：'+e.message,502); }
+  return new Response(r.body,{status:r.status,headers:H});
+}
 const GATE_OK=new Set(['/api/v4/spot/accounts','/api/v4/spot/my_trades','/api/v4/spot/orders','/api/v4/earn/dual/orders','/api/v4/earn/dual/investment_plan','/api/v4/earn/uni/lends','/api/v4/unified/accounts','/api/v4/futures/usdt/positions','/api/v4/futures/usdt/position_close','/api/v4/futures/usdt/orders','/api/v4/futures/usdt/price_orders','/api/v4/spot/open_orders','/api/v4/spot/price_orders','/api/v4/spot/account_book','/api/v4/options/my_trades','/api/v4/options/my_settlements','/api/v4/options/positions','/api/v4/options/position_close','/api/v4/options/accounts','/api/v4/options/account_book','/api/v4/wallet/deposits','/api/v4/wallet/withdrawals','/api/v4/wallet/total_balance','/api/v4/account/detail']);
 async function gateRelay(req, env){
   const H={'content-type':'application/json;charset=utf-8','access-control-allow-origin':'*','cache-control':'no-store','x-now':String(Date.now()),'access-control-expose-headers':'x-now'};
