@@ -208,6 +208,7 @@ export default {
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
       if(p==='/ai'&&req.method==='POST'){ const w = rlHit('ai:'+ipOf(req), 120, 3600e3); if(w) return TOO(w); return aiRelay(req, env); }   // 研报「AI 撰写」：转发到白名单里的 AI 服务商（Key 由用户本机提供，服务器不保存）
+      if(p.startsWith('/fd/')){ const w = rlHit('fd:'+ipOf(req), 120, 60e3); if(w) return TOO(w); return fdRoute(p,url); }   // 研报 B 档数据：ETF 资金流 / CFTC 持仓 / 国内仓单
       if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
@@ -774,31 +775,69 @@ async function tvRoute(p,url){
 // ======================= Gate 私有接口转发（自动记账用，只读）=======================
 // 浏览器在本机用 Secret 算好签名，这里只把 KEY / SIGN / Timestamp 原样转给 Gate（拿不到 Secret，也无法改动请求内容）
 // 只允许下列 GET 查询接口；不存储、不记录任何请求内容
+// ===== 研报 B 档数据（v385）：ETF 资金流（Farside 公开表格）、CFTC 持仓报告（官方 SODA 接口）、国内期货仓单（东方财富数据中心）。只读公开数据，按时缓存 =====
+const FD_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+async function fdCached(key,ttl,fn){
+  const c=caches.default, ck=new Request('https://fd.cache/'+encodeURIComponent(key));
+  try{ const h=await c.match(ck); if(h) return await h.json(); }catch(e){}
+  const v=await fn(); try{ await c.put(ck,new Response(JSON.stringify(v),{headers:{'content-type':'application/json','cache-control':'max-age='+ttl}})); }catch(e){}
+  return v;
+}
+const MON={Jan:1,Feb:2,Mar:3,Apr:4,May:5,Jun:6,Jul:7,Aug:8,Sep:9,Oct:10,Nov:11,Dec:12};
+async function fdEtf(a){
+  if(!/^(btc|eth|sol)$/.test(a)) throw new Error('不支持的资产');
+  const r=await fetch('https://farside.co.uk/'+a+'/',{headers:{'user-agent':FD_UA,'accept':'text/html'}}); if(!r.ok) throw new Error('Farside 返回 '+r.status);
+  const html=await r.text(), rows=[];
+  const trs=html.split(/<tr[\s>]/i).slice(1);
+  for(const tr of trs){
+    const cells=[...tr.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(m=>m[1].replace(/<[^>]+>/g,'').replace(/&nbsp;/g,' ').trim());
+    if(cells.length<3) continue; const m=cells[0].match(/^(\d{1,2}) ([A-Z][a-z]{2}) (\d{4})$/); if(!m||!MON[m[2]]) continue;
+    const fund=cells.slice(1,-1), dash=fund.filter(x=>x==='-'||x==='').length;   // 当天还没公布：多数基金是「-」
+    const t=cells[cells.length-1], neg=/^\(.*\)$/.test(t), v=parseFloat(t.replace(/[(),]/g,''));
+    if(fund.length&&dash>fund.length/2){ continue; }
+    rows.push({d:m[3]+'-'+String(MON[m[2]]).padStart(2,'0')+'-'+m[1].padStart(2,'0'),t:isFinite(v)?(neg?-v:v):null});
+  }
+  if(!rows.length) throw new Error('没有解析到数据（页面格式可能变了）');
+  return {a,src:'Farside Investors',unit:'百万美元',rows:rows.slice(-400)};
+}
+const COT_OK=/^[0-9A-Z]{6}$/;
+async function fdCot(codes){
+  const out={};
+  for(const c of codes){ if(!COT_OK.test(c)) continue;
+    const u='https://publicreporting.cftc.gov/resource/6dca-aqww.json?$select='+encodeURIComponent('report_date_as_yyyy_mm_dd,open_interest_all,noncomm_positions_long_all,noncomm_positions_short_all,comm_positions_long_all,comm_positions_short_all,market_and_exchange_names')+'&$where='+encodeURIComponent("cftc_contract_market_code='"+c+"'")+'&$order='+encodeURIComponent('report_date_as_yyyy_mm_dd DESC')+'&$limit=160';
+    try{ const r=await fetch(u,{headers:{'accept':'application/json','user-agent':FD_UA}}); if(!r.ok){ out[c]={err:'CFTC 返回 '+r.status}; continue; }
+      const j=await r.json(); out[c]={name:j[0]&&j[0].market_and_exchange_names||'',rows:j.map(x=>({d:String(x.report_date_as_yyyy_mm_dd||'').slice(0,10),oi:+x.open_interest_all,nl:+x.noncomm_positions_long_all,ns:+x.noncomm_positions_short_all,cl:+x.comm_positions_long_all,cs:+x.comm_positions_short_all})).reverse()}; }
+    catch(e){ out[c]={err:e.message}; } }
+  return out;
+}
+const EM='https://datacenter-web.eastmoney.com/api/data/v1/get?';
+async function fdInv(names){
+  const list=await fdCached('em-codes',86400,async()=>{ const r=await fetch(EM+new URLSearchParams({reportName:'RPT_FUTU_POSITIONCODE',columns:'TRADE_MARKET_CODE,TRADE_CODE,TRADE_TYPE',filter:'(IS_MAINCODE="1")',pageNumber:'1',pageSize:'500',source:'WEB',client:'WEB'}),{headers:{'user-agent':FD_UA,'referer':'https://data.eastmoney.com/'}}); const j=await r.json(); return (j&&j.result&&j.result.data||[]).map(x=>({c:x.TRADE_CODE,n:x.TRADE_TYPE,m:x.TRADE_MARKET_CODE})); });
+  const out={};
+  for(const raw of names){ const alts=raw.split('|').filter(Boolean); const hit=list.find(x=>alts.some(a=>x.n===a))||list.find(x=>alts.some(a=>x.n&&x.n.includes(a)));
+    if(!hit){ out[raw]={err:'没有这个品种的仓单数据'}; continue; }
+    try{ const r=await fetch(EM+new URLSearchParams({reportName:'RPT_FUTU_STOCKDATA',columns:'SECURITY_CODE,TRADE_DATE,ON_WARRANT_NUM,ADDCHANGE',filter:'(SECURITY_CODE="'+hit.c+'")',pageNumber:'1',pageSize:'250',sortTypes:'-1',sortColumns:'TRADE_DATE',source:'WEB',client:'WEB'}),{headers:{'user-agent':FD_UA,'referer':'https://data.eastmoney.com/'}});
+      const j=await r.json(), d=(j&&j.result&&j.result.data||[]).map(x=>({d:String(x.TRADE_DATE).slice(0,10),v:+x.ON_WARRANT_NUM,ch:+x.ADDCHANGE})).reverse();
+      out[raw]=d.length?{name:hit.n,rows:d}:{err:'暂无仓单数据'}; }catch(e){ out[raw]={err:e.message}; } }
+  return out;
+}
+async function fdRoute(p,url){
+  const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, R=(o,s)=>new Response(JSON.stringify(o),{status:s||200,headers:H});
+  try{
+    if(p==='/fd/etf'){ const a=(url.searchParams.get('a')||'btc').toLowerCase(); return R(Object.assign({ok:1},await fdCached('etf-'+a,1800,()=>fdEtf(a)))); }
+    if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
+    if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
+    return R({ok:0,err:'not found'},404);
+  }catch(e){ return R({ok:0,err:e.message},502); }
+}
 // 研报 AI 撰写转发：只允许下列服务商；请求体限 300 KB；不记录、不保存 Key
-const CF_AI_MODELS=['@cf/qwen/qwen3.8-27b','@cf/google/gemma-4-26b-a4b-it','@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/zai-org/glm-4.7-flash','@cf/openai/gpt-oss-120b','@cf/deepseek-ai/deepseek-v4.1-flash-1017'];
 const AI_HOST={zhipu:'https://open.bigmodel.cn/api/paas/v4/chat/completions',deepseek:'https://api.deepseek.com/chat/completions',qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',moonshot:'https://api.moonshot.cn/v1/chat/completions',openai:'https://api.openai.com/v1/chat/completions',claude:'https://api.anthropic.com/v1/messages'};
 async function aiRelay(req, env){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, E=(m,c)=>new Response(JSON.stringify({err:m}),{status:c,headers:H});
   const txt=await req.text(); if(txt.length>300000) return E('请求太大',413);
   let b; try{ b=JSON.parse(txt); }catch(e){ return E('请求格式错误',400); }
-  // Cloudflare Workers AI：用本账号每天的免费额度，不需要 Key（wrangler.toml 里要有 [ai] binding = "AI"）
-  if(b&&b.prov==='cf'){
-    if(!env.AI) return E('服务器还没开启 Workers AI：在 wrangler.toml 末尾加上 [ai] 和 binding = "AI" 两行后重新部署',501);
-    { const dk='aicf:'+new Date().toISOString().slice(0,10); let n=0; try{ n=+(await env.LIC.get(dk))||0; }catch(e){} if(n>=60) return E('Workers AI：今天的调用次数已达服务器上限（60 次），明天再试',429); try{ await env.LIC.put(dk,String(n+1),{expirationTtl:172800}); }catch(e){} }   // 每天最多 60 次，防止被他人刷用额度
-    // 模型会被 Cloudflare 下线：用户没指定模型时按下面顺序自动找第一个能用的；指定的模型下线了也自动往下换
-    const q=b.body||{}, want=String(q.model||''); if(want&&!/^@cf\//.test(want)) return E('Workers AI 模型名要以 @cf/ 开头',400);
-    const list=[...new Set([want].concat(CF_AI_MODELS).filter(Boolean))], tried=[];
-    for(const model of list){
-      try{ const r=await env.AI.run(model,{messages:q.messages||[],max_tokens:Math.min(8000,Math.max(3000,+q.max_tokens||3000)),temperature:q.temperature===undefined?0.4:+q.temperature});
-        let t=r&&(r.response||(r.choices&&r.choices[0]&&r.choices[0].message&&r.choices[0].message.content)||(r.result&&(r.result.response||(r.result.choices&&r.result.choices[0]&&r.result.choices[0].message&&r.result.choices[0].message.content)))); if(t&&typeof t==='object') t=JSON.stringify(t);
-        t=String(t||'').replace(/<think>[\s\S]*?<\/think>/g,'').trim(); if(!t){ tried.push(model+'：空结果'); continue; }
-        return new Response(JSON.stringify({choices:[{message:{content:t}}],model}),{headers:H}); }
-      catch(e){ const m=String(e&&e.message||e);
-        if(/neuron|quota|exceed|4006|daily/i.test(m)) return E('今天的免费额度已用完（北京时间 8 点重置）',429);
-        tried.push(model.replace('@cf/','')+'：'+m.replace(/See the model catalog.*$/,'').slice(0,90)); if(/deprecat|5028|5007|5035|not available on|no such model|not found|invalid model/i.test(m)) continue; if(tried.length>=4) break; }
-    }
-    return E('没有可用的模型（'+tried.join('；').slice(0,700)+'）',502);
-  }
+  // Cloudflare Workers AI 已停用（v381）：避免其他用户共用本账号的免费额度
+  if(b&&b.prov==='cf') return E('Cloudflare Workers AI 已停用，请在 AI 撰写设置里改用 DeepSeek 或智谱',410);
   const u=AI_HOST[b&&b.prov]; if(!u) return E('不支持的服务商',400); if(!b.key||typeof b.key!=='string'||!b.body||typeof b.body!=='object') return E('缺少 Key 或请求内容',400);
   const h=b.prov==='claude'?{'content-type':'application/json','x-api-key':b.key,'anthropic-version':'2023-06-01'}:{'content-type':'application/json','authorization':'Bearer '+b.key};
   let r; try{ r=await fetch(u,{method:'POST',headers:h,body:JSON.stringify(b.body)}); }catch(e){ return E('连接服务商失败：'+e.message,502); }
