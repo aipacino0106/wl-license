@@ -208,6 +208,7 @@ export default {
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
       if(p==='/ai'&&req.method==='POST'){ const w = rlHit('ai:'+ipOf(req), 120, 3600e3); if(w) return TOO(w); return aiRelay(req, env); }   // 研报「AI 撰写」：转发到白名单里的 AI 服务商（Key 由用户本机提供，服务器不保存）
+      if(p==='/rs'||p.startsWith('/rs/')) return rsRoute(req, env, p, url);   // 研报分享链接：上传 PDF 得到一个 24 小时有效的链接
       if(p.startsWith('/fd/')){ const w = rlHit('fd:'+ipOf(req), 120, 60e3); if(w) return TOO(w); return fdRoute(p,url); }   // 研报 B 档数据：ETF 资金流 / CFTC 持仓 / 国内仓单
       if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
@@ -829,6 +830,27 @@ async function fdRoute(p,url){
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
     return R({ok:0,err:'not found'},404);
   }catch(e){ return R({ok:0,err:e.message},502); }
+}
+// ===== 研报分享链接（v402）：已授权的 App 上传一份 PDF，存 24 小时，换一个短链接；打开链接直接看 PDF =====
+async function rsRoute(req, env, p, url){
+  const CH = {'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,OPTIONS','access-control-allow-headers':'content-type,x-wl-tk,x-name','access-control-max-age':'86400'};
+  const JR = (o, c) => new Response(JSON.stringify(o), {status: c || 200, headers: Object.assign({'content-type':'application/json;charset=utf-8','cache-control':'no-store'}, CH)});
+  if(req.method === 'OPTIONS') return new Response(null, {headers: CH});
+  if(p === '/rs' && req.method === 'POST'){
+    const t = await verifyToken(req.headers.get('x-wl-tk'), env.TOKEN_SECRET); if(!t || !t.key) return JR({ok:0, err:'需要在已授权的 App 里使用'}, 401);
+    const w = rlHit('rs:'+t.key, 40, 3600e3) || rlHit('rsip:'+ipOf(req), 60, 3600e3); if(w) return JR({ok:0, err:'分享太频繁，请稍后再试'}, 429);
+    const buf = await req.arrayBuffer(); if(buf.byteLength < 100 || buf.byteLength > 8 * 1048576) return JR({ok:0, err:'文件大小不对（最大 8 MB）'}, 413);
+    const head = new Uint8Array(buf, 0, 5); if(String.fromCharCode(...head) !== '%PDF-') return JR({ok:0, err:'只能分享 PDF'}, 415);
+    const abc = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789', rnd = crypto.getRandomValues(new Uint8Array(12)); let id = ''; for(const b of rnd) id += abc[b % abc.length];
+    let name = ''; try{ name = decodeURIComponent(req.headers.get('x-name') || '').replace(/[\\/:*?"<>|\r\n]+/g, '-').slice(0, 80); }catch(e){}
+    await env.LIC.put('rs:'+id, buf, {expirationTtl: 86400, metadata: {n: name || '研报.pdf', at: Date.now()}});
+    return JR({ok:1, url: url.origin + '/rs/' + id, exp: Date.now() + 86400e3});
+  }
+  const id = p.slice(4); if(!/^[A-Za-z0-9]{12}$/.test(id)) return new Response('Not found', {status: 404});
+  const r = await env.LIC.getWithMetadata('rs:'+id, {type: 'arrayBuffer'});
+  if(!r || !r.value) return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font:16px -apple-system,sans-serif;display:grid;place-items:center;height:90vh;color:#555;margin:0"><div>这个研报链接已过期（有效期 24 小时）</div></body>', {status: 404, headers: {'content-type':'text/html;charset=utf-8'}});
+  const n = (r.metadata && r.metadata.n) || '研报.pdf';
+  return new Response(r.value, {headers: {'content-type':'application/pdf','content-disposition':"inline; filename=\"report.pdf\"; filename*=UTF-8''"+encodeURIComponent(n),'cache-control':'private, max-age=3600','x-robots-tag':'noindex'}});
 }
 // 研报 AI 撰写转发：只允许下列服务商；请求体限 300 KB；不记录、不保存 Key
 const AI_HOST={zhipu:'https://open.bigmodel.cn/api/paas/v4/chat/completions',deepseek:'https://api.deepseek.com/chat/completions',qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',moonshot:'https://api.moonshot.cn/v1/chat/completions',openai:'https://api.openai.com/v1/chat/completions',claude:'https://api.anthropic.com/v1/messages'};
