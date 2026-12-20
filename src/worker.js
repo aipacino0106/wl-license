@@ -208,12 +208,15 @@ export default {
       if(p==='/m'||p.startsWith('/m/')){ const r=mobileRoute(p,url); if(r) return r; }
       if(p==='/gate'){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST','access-control-allow-headers':'content-type','access-control-max-age':'86400'}}); return gateRelay(req, env); }
       if(p==='/ai'&&req.method==='POST'){ const w = rlHit('ai:'+ipOf(req), 120, 3600e3); if(w) return TOO(w); return aiRelay(req, env); }   // 研报「AI 撰写」：转发到白名单里的 AI 服务商（Key 由用户本机提供，服务器不保存）
-      if(p==='/rs'||p.startsWith('/rs/')) return rsRoute(req, env, p, url);   // 研报分享链接：上传 PDF 得到一个 24 小时有效的链接
+      if(p==='/rs'||p.startsWith('/rs/')) return rsRoute(req, env, p, url);
+      if(p.startsWith('/ob/')) return obRoute(req, env, p, url);   // 挂单热力：多交易所现货订单簿（实时转发 + 7 天历史）   // 研报分享链接：上传 PDF 得到一个 24 小时有效的链接
       if(p.startsWith('/fd/')){ const w = rlHit('fd:'+ipOf(req), 120, 60e3); if(w) return TOO(w); return fdRoute(p,url); }   // 研报 B 档数据：ETF 资金流 / CFTC 持仓 / 国内仓单
       if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
-  }
+  },
+  // 挂单热力：每分钟轮流采一个品种（需要在 wrangler.toml 里配 D1 数据库和定时触发；没配时什么也不做）
+  async scheduled(ev, env, ctx){ ctx.waitUntil(obCron(env, ev.scheduledTime).catch(() => {})); }
 };
 
 // 加载器模板：发给最终用户的文件（后台「下载用户加载器文件」，或直接访问 /loader）。__SERVER__ 会替换成你的 Worker 网址。
@@ -881,4 +884,96 @@ async function gateRelay(req, env){
     const r=await fetch('https://api.gateio.ws'+p+(q?'?'+q:''),{headers:{KEY:b.k,SIGN:b.s,Timestamp:b.t,Accept:'application/json','Content-Type':'application/json'}});
     return new Response(await r.text(),{status:r.status,headers:H});
   }catch(e){ return new Response(JSON.stringify({err:'服务器连不上 Gate：'+(e&&e.message||e)}),{status:502,headers:H}); }
+}
+
+// ======================= 挂单热力（多交易所现货订单簿）=======================
+// /ob/raw?ex=binance&b=BTC  把交易所公开深度原样转发（浏览器直连失败时用；需要授权 token）
+// /ob/hist?b=BTC&h=72       取历史快照（D1）；/ob/list GET 看历史名单、POST 改名单（最多 6 个，需要 token）
+// /ob/probe                 连通性检查：服务器能连上哪些交易所、数据库和定时任务是否就绪（公开，限频）
+// 定时任务：每分钟轮流采名单里的一个品种 → 按价位分档汇总成一行写进 D1，保留 7 天
+const OB_EX = {
+  binance: {n: 'Binance', u: b => [`https://data-api.binance.vision/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://api.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`]},
+  okx: {n: 'OKX', u: b => [`https://www.okx.com/api/v5/market/books-full?instId=${b}-USDT&sz=5000`]},
+  bybit: {n: 'Bybit', u: b => [`https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${b}USDT&limit=200`]},
+  gate: {n: 'Gate', u: b => [`https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${b}_USDT&limit=1000`]},
+  coinbase: {n: 'Coinbase', u: b => [`https://api.coinbase.com/api/v3/brokerage/market/product_book?product_id=${b}-USD&limit=1000`]},
+  kraken: {n: 'Kraken', u: b => [`https://api.kraken.com/0/public/Depth?pair=${b === 'BTC' ? 'XBT' : b}USD&count=500`]},
+  upbit: {n: 'Upbit', u: b => [`https://api.upbit.com/v1/orderbook?markets=USDT-${b}`]}
+};
+const OB_MAX_LIST = 6, OB_KEEP = 7 * 864e5;
+function obParse(ex, j){
+  const N = a => (a || []).map(x => Array.isArray(x) ? [+x[0], +x[1]] : [+x.price, +x.size]).filter(x => x[0] > 0 && x[1] > 0);
+  if(ex === 'binance' || ex === 'gate') return {b: N(j.bids), a: N(j.asks)};
+  if(ex === 'okx'){ const d = j.data && j.data[0]; return d ? {b: N(d.bids), a: N(d.asks)} : null; }
+  if(ex === 'bybit'){ const r = j.result; return r ? {b: N(r.b), a: N(r.a)} : null; }
+  if(ex === 'coinbase'){ const r = j.pricebook; return r ? {b: N(r.bids), a: N(r.asks)} : null; }
+  if(ex === 'kraken'){ const r = j.result && Object.values(j.result)[0]; return r ? {b: N(r.bids), a: N(r.asks)} : null; }
+  if(ex === 'upbit'){ const u = j[0] && j[0].orderbook_units; return u ? {b: u.map(x => [+x.bid_price, +x.bid_size]), a: u.map(x => [+x.ask_price, +x.ask_size])} : null; }
+  return null;
+}
+async function obFetch(ex, b, ms){
+  const urls = OB_EX[ex].u(b); let last = '';
+  for(const u of urls){
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), ms || 8000);
+    try{ const r = await fetch(u, {signal: ctl.signal, headers: {'user-agent': 'Mozilla/5.0', accept: 'application/json'}}); clearTimeout(tm); if(r.ok) return {ok: true, r}; last = 'HTTP ' + r.status; }
+    catch(e){ clearTimeout(tm); last = e.name === 'AbortError' ? '超时' : e.message; }
+  }
+  return {ok: false, err: last};
+}
+function obStep(px){ const raw = px * .0025, e = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / e; return (f < 1.5 ? 1 : f < 3.5 ? 2.5 : f < 7.5 ? 5 : 10) * e; }
+// 分档：以当前各家中间价的中位数为中心，上下 10% 内按 step 分档，单位是美元（价 × 量）
+function obBucket(books, step){
+  const mids = Object.values(books).map(x => x.b.length && x.a.length ? (x.b[0][0] + x.a[0][0]) / 2 : 0).filter(x => x > 0).sort((p, q) => p - q);
+  if(!mids.length) return null; const mid = mids[Math.floor(mids.length / 2)], s = step || obStep(mid), k0 = Math.floor(mid * .9 / s), k1 = Math.ceil(mid * 1.1 / s), n = k1 - k0 + 1;
+  const B = new Array(n).fill(0), A = new Array(n).fill(0), X = {};
+  for(const ex in books){ const bk = books[ex]; let b5 = 0, a5 = 0, lo = mid, hi = mid;
+    bk.b.forEach(([p, q]) => { const k = Math.floor(p / s) - k0; if(k >= 0 && k < n){ B[k] += p * q; if(p >= mid * .95) b5 += p * q; } if(p < lo) lo = p; });
+    bk.a.forEach(([p, q]) => { const k = Math.floor(p / s) - k0; if(k >= 0 && k < n){ A[k] += p * q; if(p <= mid * 1.05) a5 += p * q; } if(p > hi) hi = p; });
+    X[ex] = [Math.round(b5), Math.round(a5), +((mid - lo) / mid * 100).toFixed(2), +((hi - mid) / mid * 100).toFixed(2)]; }
+  return {m: mid, s, k: k0, b: B.map(Math.round), a: A.map(Math.round), x: X};
+}
+async function obDb(env){ if(!env.DB) return null; if(!obDb.ok){ await env.DB.batch([env.DB.prepare('CREATE TABLE IF NOT EXISTS ob (sym TEXT NOT NULL, t INTEGER NOT NULL, d TEXT NOT NULL, PRIMARY KEY (sym, t))'), env.DB.prepare('CREATE TABLE IF NOT EXISTS obcfg (k TEXT PRIMARY KEY, v TEXT)')]); obDb.ok = 1; } return env.DB; }
+async function obCfg(db, k, v){ if(v === undefined){ const r = await db.prepare('SELECT v FROM obcfg WHERE k = ?').bind(k).first(); return r ? JSON.parse(r.v) : null; } await db.prepare('INSERT INTO obcfg (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, JSON.stringify(v)).run(); }
+async function obList(db){ const l = await obCfg(db, 'list'); return Array.isArray(l) && l.length ? l : ['BTC', 'ETH']; }
+async function obCron(env, now){
+  const db = await obDb(env); if(!db) return; now = now || Date.now();
+  const list = await obList(db), sym = list[Math.floor(now / 60e3) % list.length], books = {}, st = {};
+  await Promise.all(Object.keys(OB_EX).map(async ex => { const f = await obFetch(ex, sym, 7000); if(!f.ok){ st[ex] = f.err; return; } try{ const bk = obParse(ex, await f.r.json()); if(bk && bk.b.length && bk.a.length){ books[ex] = bk; st[ex] = 'ok'; } else st[ex] = '无数据'; }catch(e){ st[ex] = '解析失败'; } }));
+  const steps = (await obCfg(db, 'step')) || {}; const row = obBucket(books, steps[sym]);
+  if(row){ if(!steps[sym]){ steps[sym] = row.s; await obCfg(db, 'step', steps); } await db.prepare('INSERT OR REPLACE INTO ob (sym, t, d) VALUES (?, ?, ?)').bind(sym, Math.floor(now / 60e3) * 60e3, JSON.stringify(row)).run(); }
+  await obCfg(db, 'last', {at: now, sym, st, ok: !!row});
+  if(Math.floor(now / 60e3) % 60 === 0) await db.prepare('DELETE FROM ob WHERE t < ?').bind(now - OB_KEEP).run();
+}
+async function obRoute(req, env, p, url){
+  const CH = {'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,x-wl-tk', 'access-control-max-age': '86400'};
+  const JR = (o, c, cc) => new Response(JSON.stringify(o), {status: c || 200, headers: Object.assign({'content-type': 'application/json;charset=utf-8', 'cache-control': cc || 'no-store'}, CH)});
+  if(req.method === 'OPTIONS') return new Response(null, {headers: CH});
+  const sym = String(url.searchParams.get('b') || 'BTC').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'BTC';
+  if(p === '/ob/probe'){
+    const w = rlHit('obp:' + ipOf(req), 20, 3600e3); if(w) return JR({ok: 0, err: '检查太频繁，稍后再试'}, 429);
+    const res = {}; await Promise.all(Object.keys(OB_EX).map(async ex => { const t0 = Date.now(), f = await obFetch(ex, sym, 8000); if(!f.ok){ res[ex] = {ok: 0, err: f.err}; return; } try{ const bk = obParse(ex, await f.r.json()); res[ex] = bk && bk.b.length ? {ok: 1, 档数: bk.b.length + bk.a.length, 买一: bk.b[0][0], 卖一: bk.a[0][0], 毫秒: Date.now() - t0} : {ok: 0, err: '无数据'}; }catch(e){ res[ex] = {ok: 0, err: '解析失败'}; } }));
+    let db = null, last = null, rows = 0, list = null; try{ db = await obDb(env); if(db){ last = await obCfg(db, 'last'); list = await obList(db); const r = await db.prepare('SELECT COUNT(*) AS n FROM ob').first(); rows = r ? r.n : 0; } }catch(e){ db = null; last = {err: e.message}; }
+    return JR({品种: sym, 交易所: res, 数据库: db ? '已连接' : '未配置（第二步再配）', 历史名单: list, 已存快照: rows, 最近一次定时采样: last ? Object.assign({}, last, {距今秒: last.at ? Math.round((Date.now() - last.at) / 1000) : null}) : '还没有（定时任务未配置或未运行）'});
+  }
+  const tk = await verifyToken(req.headers.get('x-wl-tk'), env.TOKEN_SECRET); if(!tk || !tk.key) return JR({ok: 0, err: '需要在已授权的 App 里使用'}, 401);
+  if(p === '/ob/raw'){
+    const ex = url.searchParams.get('ex'); if(!OB_EX[ex]) return JR({ok: 0, err: '不支持的交易所'}, 400);
+    const w = rlHit('obr:' + tk.key, 900, 3600e3); if(w) return JR({ok: 0, err: '请求太频繁'}, 429);
+    const f = await obFetch(ex, sym, 8000); if(!f.ok) return JR({ok: 0, err: OB_EX[ex].n + '：' + f.err}, 502);
+    return new Response(f.r.body, {status: 200, headers: Object.assign({'content-type': 'application/json', 'cache-control': 'no-store'}, CH)});
+  }
+  const db = await obDb(env); if(!db) return JR({ok: 0, err: '服务器还没配置历史数据库', nodb: 1}, 503);
+  if(p === '/ob/hist'){
+    const w = rlHit('obh:' + tk.key, 240, 3600e3); if(w) return JR({ok: 0, err: '请求太频繁'}, 429);
+    const h = Math.max(1, Math.min(168, +url.searchParams.get('h') || 72)), since = Math.max(+url.searchParams.get('since') || 0, Date.now() - h * 3600e3);
+    const r = await db.prepare('SELECT t, d FROM ob WHERE sym = ? AND t > ? ORDER BY t').bind(sym, since).all();
+    return JR({ok: 1, sym, rows: (r.results || []).map(x => [x.t, JSON.parse(x.d)])});
+  }
+  if(p === '/ob/list'){
+    if(req.method === 'POST'){ let b = {}; try{ b = await req.json(); }catch(e){} const l = [...new Set((b.list || []).map(x => String(x).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)).filter(Boolean))];
+      if(!l.length) return JR({ok: 0, err: '名单不能为空'}, 400); if(l.length > OB_MAX_LIST) return JR({ok: 0, err: `最多 ${OB_MAX_LIST} 个品种`}, 400);
+      await obCfg(db, 'list', l); return JR({ok: 1, list: l}); }
+    return JR({ok: 1, list: await obList(db), max: OB_MAX_LIST, last: await obCfg(db, 'last')});
+  }
+  return JR({ok: 0, err: 'not found'}, 404);
 }
