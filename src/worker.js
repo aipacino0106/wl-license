@@ -890,14 +890,13 @@ async function gateRelay(req, env){
 // /ob/raw?ex=binance&b=BTC  把交易所公开深度原样转发（浏览器直连失败时用；需要授权 token）
 // /ob/hist?b=BTC&h=72       取历史快照（D1）；/ob/list GET 看历史名单、POST 改名单（最多 6 个，需要 token）
 // /ob/probe                 连通性检查：服务器能连上哪些交易所、数据库和定时任务是否就绪（公开，限频）
-// 定时任务：每分钟轮流采名单里的一个品种 → 按价位分档汇总成一行写进 D1，保留 7 天
+// 定时任务：每分钟轮流采名单里的一个品种，按交易所、按价位分档累加；每满 10 分钟取平均写一行进 D1（表 ob2），保留 7 天
 const OB_EX = {
   // 币安的主站网关会拒绝 Cloudflare 的服务器 IP（403），依次试：谷歌云节点、行情专用域名、主站
   binance: {n: 'Binance', u: b => [`https://api-gcp.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://data-api.binance.vision/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://api.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`]},
   okx: {n: 'OKX', u: b => [`https://www.okx.com/api/v5/market/books-full?instId=${b}-USDT&sz=5000`]},
   bybit: {n: 'Bybit', u: b => [`https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${b}USDT&limit=200`]},
   gate: {n: 'Gate', u: b => [`https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${b}_USDT&limit=1000`]},
-  coinbase: {n: 'Coinbase', u: b => [`https://api.coinbase.com/api/v3/brokerage/market/product_book?product_id=${b}-USD&limit=1000`]},
   kraken: {n: 'Kraken', u: b => [`https://api.kraken.com/0/public/Depth?pair=${b === 'BTC' ? 'XBT' : b}USD&count=500`]},
   upbit: {n: 'Upbit', u: b => [`https://api.upbit.com/v1/orderbook?markets=USDT-${b}`]}
 };
@@ -907,7 +906,6 @@ function obParse(ex, j){
   if(ex === 'binance' || ex === 'gate') return {b: N(j.bids), a: N(j.asks)};
   if(ex === 'okx'){ const d = j.data && j.data[0]; return d ? {b: N(d.bids), a: N(d.asks)} : null; }
   if(ex === 'bybit'){ const r = j.result; return r ? {b: N(r.b), a: N(r.a)} : null; }
-  if(ex === 'coinbase'){ const r = j.pricebook; return r ? {b: N(r.bids), a: N(r.asks)} : null; }
   if(ex === 'kraken'){ const r = j.result && Object.values(j.result)[0]; return r ? {b: N(r.bids), a: N(r.asks)} : null; }
   if(ex === 'upbit'){ const u = j[0] && j[0].orderbook_units; return u ? {b: u.map(x => [+x.bid_price, +x.bid_size]), a: u.map(x => [+x.ask_price, +x.ask_size])} : null; }
   return null;
@@ -923,27 +921,51 @@ async function obFetch(ex, b, ms){
 }
 function obStep(px){ const raw = px * .0025, e = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / e; return (f < 1.5 ? 1 : f < 3.5 ? 2.5 : f < 7.5 ? 5 : 10) * e; }
 // 分档：以当前各家中间价的中位数为中心，上下 10% 内按 step 分档，单位是美元（价 × 量）
-function obBucket(books, step){
-  const mids = Object.values(books).map(x => x.b.length && x.a.length ? (x.b[0][0] + x.a[0][0]) / 2 : 0).filter(x => x > 0).sort((p, q) => p - q);
-  if(!mids.length) return null; const mid = mids[Math.floor(mids.length / 2)], s = step || obStep(mid), k0 = Math.floor(mid * .9 / s), k1 = Math.ceil(mid * 1.1 / s), n = k1 - k0 + 1;
-  const B = new Array(n).fill(0), A = new Array(n).fill(0), X = {};
-  for(const ex in books){ const bk = books[ex]; let b5 = 0, a5 = 0, lo = mid, hi = mid;
-    bk.b.forEach(([p, q]) => { const k = Math.floor(p / s) - k0; if(k >= 0 && k < n){ B[k] += p * q; if(p >= mid * .95) b5 += p * q; } if(p < lo) lo = p; });
-    bk.a.forEach(([p, q]) => { const k = Math.floor(p / s) - k0; if(k >= 0 && k < n){ A[k] += p * q; if(p <= mid * 1.05) a5 += p * q; } if(p > hi) hi = p; });
-    X[ex] = [Math.round(b5), Math.round(a5), +((mid - lo) / mid * 100).toFixed(2), +((hi - mid) / mid * 100).toFixed(2)]; }
-  return {m: mid, s, k: k0, b: B.map(Math.round), a: A.map(Math.round), x: X};
+// 每家交易所单独记：中间价、可见深度范围（%）、按价位分档的买卖金额、现价 ±0.5/1/2/5% 内的买卖合计
+const OB_R = [.5, 1, 2, 5];
+function obRec(books, step){
+  const mids = Object.values(books).map(x => (x.b[0][0] + x.a[0][0]) / 2).sort((p, q) => p - q);
+  if(!mids.length) return null; const mid = mids[Math.floor(mids.length / 2)], s = step || obStep(mid), lo = mid * .9, hi = mid * 1.1, x = {};
+  for(const ex in books){ const bk = books[ex]; bk.b.sort((p, q) => q[0] - p[0]); bk.a.sort((p, q) => p[0] - q[0]);
+    const m = (bk.b[0][0] + bk.a[0][0]) / 2, B = {}, A = {}, e = OB_R.map(() => [0, 0]); let mn = m, mx = m;
+    for(const [p, q] of bk.b){ const v = p * q; if(p < mn) mn = p; if(p >= lo){ const k = Math.floor(p / s + 1e-9); B[k] = (B[k] || 0) + v; } for(let i = 0; i < 4; i++) if(p >= m * (1 - OB_R[i] / 100)) e[i][0] += v; }
+    for(const [p, q] of bk.a){ const v = p * q; if(p > mx) mx = p; if(p <= hi){ const k = Math.floor(p / s + 1e-9); A[k] = (A[k] || 0) + v; } for(let i = 0; i < 4; i++) if(p <= m * (1 + OB_R[i] / 100)) e[i][1] += v; }
+    x[ex] = {m, dl: (m - mn) / m * 100, du: (mx - m) / m * 100, B, A, e};
+  }
+  return {m: mid, s, x};
 }
-async function obDb(env){ if(!env.DB) return null; if(!obDb.ok){ await env.DB.batch([env.DB.prepare('CREATE TABLE IF NOT EXISTS ob (sym TEXT NOT NULL, t INTEGER NOT NULL, d TEXT NOT NULL, PRIMARY KEY (sym, t))'), env.DB.prepare('CREATE TABLE IF NOT EXISTS obcfg (k TEXT PRIMARY KEY, v TEXT)')]); obDb.ok = 1; } return env.DB; }
+// 10 分钟累加器（存在 obcfg 里）：样本相加，写库时除以每家交易所各自的样本数
+function obAccAdd(acc, rec){
+  acc.n = (acc.n || 0) + 1; acc.x = acc.x || {};
+  for(const ex in rec.x){ const r = rec.x[ex], a = acc.x[ex] || (acc.x[ex] = {n: 0, m: 0, dl: 1e9, du: 1e9, B: {}, A: {}, e: OB_R.map(() => [0, 0])});
+    a.n++; a.m += r.m; a.dl = Math.min(a.dl, r.dl); a.du = Math.min(a.du, r.du);
+    for(const k in r.B) a.B[k] = (a.B[k] || 0) + r.B[k]; for(const k in r.A) a.A[k] = (a.A[k] || 0) + r.A[k];
+    r.e.forEach((v, i) => { a.e[i][0] += v[0]; a.e[i][1] += v[1]; }); }
+  return acc;
+}
+function obAccRow(acc){
+  const x = {}, ms = [];
+  for(const ex in acc.x){ const a = acc.x[ex], ks = Object.keys(a.B).concat(Object.keys(a.A)).map(Number); if(!ks.length) continue;
+    const k0 = Math.min(...ks), k1 = Math.max(...ks), arr = M => { const r = new Array(k1 - k0 + 1).fill(0); for(const k in M) r[k - k0] = Math.round(M[k] / a.n); return r; };
+    x[ex] = {n: a.n, m: +(a.m / a.n).toPrecision(10), dl: +a.dl.toFixed(3), du: +a.du.toFixed(3), k0, b: arr(a.B), a: arr(a.A), e: a.e.map(v => [Math.round(v[0] / a.n), Math.round(v[1] / a.n)])}; ms.push(x[ex].m); }
+  if(!ms.length) return null; ms.sort((p, q) => p - q);
+  return {s: acc.s, m: ms[Math.floor(ms.length / 2)], n: acc.n, x};
+}
+async function obDb(env){ if(!env.DB) return null; if(!obDb.ok){ await env.DB.batch([env.DB.prepare('CREATE TABLE IF NOT EXISTS ob2 (sym TEXT NOT NULL, t INTEGER NOT NULL, d TEXT NOT NULL, PRIMARY KEY (sym, t))'), env.DB.prepare('CREATE TABLE IF NOT EXISTS obcfg (k TEXT PRIMARY KEY, v TEXT)')]); obDb.ok = 1; } return env.DB; }
 async function obCfg(db, k, v){ if(v === undefined){ const r = await db.prepare('SELECT v FROM obcfg WHERE k = ?').bind(k).first(); return r ? JSON.parse(r.v) : null; } await db.prepare('INSERT INTO obcfg (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, JSON.stringify(v)).run(); }
 async function obList(db){ const l = await obCfg(db, 'list'); return Array.isArray(l) && l.length ? l : ['BTC', 'ETH']; }
 async function obCron(env, now){
   const db = await obDb(env); if(!db) return; now = now || Date.now();
   const list = await obList(db), sym = list[Math.floor(now / 60e3) % list.length], books = {}, st = {};
   await Promise.all(Object.keys(OB_EX).map(async ex => { const f = await obFetch(ex, sym, 7000); if(!f.ok){ st[ex] = f.err; return; } try{ const bk = obParse(ex, await f.r.json()); if(bk && bk.b.length && bk.a.length){ books[ex] = bk; st[ex] = 'ok'; } else st[ex] = '无数据'; }catch(e){ st[ex] = '解析失败'; } }));
-  const steps = (await obCfg(db, 'step')) || {}; const row = obBucket(books, steps[sym]);
-  if(row){ if(!steps[sym]){ steps[sym] = row.s; await obCfg(db, 'step', steps); } await db.prepare('INSERT OR REPLACE INTO ob (sym, t, d) VALUES (?, ?, ?)').bind(sym, Math.floor(now / 60e3) * 60e3, JSON.stringify(row)).run(); }
-  await obCfg(db, 'last', {at: now, sym, st, ok: !!row});
-  if(Math.floor(now / 60e3) % 60 === 0) await db.prepare('DELETE FROM ob WHERE t < ?').bind(now - OB_KEEP).run();
+  const steps = (await obCfg(db, 'step')) || {}, rec = obRec(books, steps[sym]), slot = Math.floor(now / 600e3) * 600e3;
+  if(rec && !steps[sym]){ steps[sym] = rec.s; await obCfg(db, 'step', steps); }
+  let acc = await obCfg(db, 'acc:' + sym), wrote = 0;
+  if(acc && acc.t !== slot){ const row = obAccRow(acc); if(row){ await db.prepare('INSERT OR REPLACE INTO ob2 (sym, t, d) VALUES (?, ?, ?)').bind(sym, acc.t, JSON.stringify(row)).run(); wrote = 1; } acc = null; }
+  if(rec){ acc = obAccAdd(acc || {t: slot, s: rec.s}, rec); }
+  if(acc) await obCfg(db, 'acc:' + sym, acc);
+  await obCfg(db, 'last', {at: now, sym, st, ok: !!rec, 本段样本: acc ? acc.n : 0, 写入: wrote});
+  if(Math.floor(now / 60e3) % 60 === 0) await db.prepare('DELETE FROM ob2 WHERE t < ?').bind(now - OB_KEEP).run();
 }
 async function obRoute(req, env, p, url){
   const CH = {'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,x-wl-tk', 'access-control-max-age': '86400'};
@@ -953,7 +975,7 @@ async function obRoute(req, env, p, url){
   if(p === '/ob/probe'){
     const w = rlHit('obp:' + ipOf(req), 20, 3600e3); if(w) return JR({ok: 0, err: '检查太频繁，稍后再试'}, 429);
     const res = {}; await Promise.all(Object.keys(OB_EX).map(async ex => { const t0 = Date.now(), f = await obFetch(ex, sym, 8000); if(!f.ok){ res[ex] = {ok: 0, err: f.err}; return; } try{ const bk = obParse(ex, await f.r.json()); res[ex] = bk && bk.b.length ? {ok: 1, 档数: bk.b.length + bk.a.length, 买一: bk.b[0][0], 卖一: bk.a[0][0], 毫秒: Date.now() - t0, 地址: f.host} : {ok: 0, err: '无数据'}; }catch(e){ res[ex] = {ok: 0, err: '解析失败'}; } }));
-    let db = null, last = null, rows = 0, list = null; try{ db = await obDb(env); if(db){ last = await obCfg(db, 'last'); list = await obList(db); const r = await db.prepare('SELECT COUNT(*) AS n FROM ob').first(); rows = r ? r.n : 0; } }catch(e){ db = null; last = {err: e.message}; }
+    let db = null, last = null, rows = 0, list = null; try{ db = await obDb(env); if(db){ last = await obCfg(db, 'last'); list = await obList(db); const r = await db.prepare('SELECT COUNT(*) AS n FROM ob2').first(); rows = r ? r.n : 0; } }catch(e){ db = null; last = {err: e.message}; }
     return JR({品种: sym, 交易所: res, 数据库: db ? '已连接' : '未配置（第二步再配）', 历史名单: list, 已存快照: rows, 最近一次定时采样: last ? Object.assign({}, last, {距今秒: last.at ? Math.round((Date.now() - last.at) / 1000) : null}) : '还没有（定时任务未配置或未运行）'});
   }
   const tk = await verifyToken(req.headers.get('x-wl-tk'), env.TOKEN_SECRET); if(!tk || !tk.key) return JR({ok: 0, err: '需要在已授权的 App 里使用'}, 401);
@@ -967,8 +989,8 @@ async function obRoute(req, env, p, url){
   if(p === '/ob/hist'){
     const w = rlHit('obh:' + tk.key, 240, 3600e3); if(w) return JR({ok: 0, err: '请求太频繁'}, 429);
     const h = Math.max(1, Math.min(168, +url.searchParams.get('h') || 72)), since = Math.max(+url.searchParams.get('since') || 0, Date.now() - h * 3600e3);
-    const r = await db.prepare('SELECT t, d FROM ob WHERE sym = ? AND t > ? ORDER BY t').bind(sym, since).all();
-    return JR({ok: 1, sym, rows: (r.results || []).map(x => [x.t, JSON.parse(x.d)])});
+    const r = await db.prepare('SELECT t, d FROM ob2 WHERE sym = ? AND t > ? ORDER BY t').bind(sym, since).all();
+    return JR({ok: 1, v: 2, sym, rows: (r.results || []).map(x => [x.t, JSON.parse(x.d)])});
   }
   if(p === '/ob/list'){
     if(req.method === 'POST'){ let b = {}; try{ b = await req.json(); }catch(e){} const l = [...new Set((b.list || []).map(x => String(x).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)).filter(Boolean))];
