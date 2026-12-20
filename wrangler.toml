@@ -15,3 +15,11 @@ kv_namespaces = [
 
 [ai]
 binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wl-ob"
+database_id = "1f113684-4850-4a52-b7a1-40a368a5faa1"
+
+[triggers]
+crons = ["* * * * *"]
