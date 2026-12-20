@@ -892,7 +892,8 @@ async function gateRelay(req, env){
 // /ob/probe                 连通性检查：服务器能连上哪些交易所、数据库和定时任务是否就绪（公开，限频）
 // 定时任务：每分钟轮流采名单里的一个品种 → 按价位分档汇总成一行写进 D1，保留 7 天
 const OB_EX = {
-  binance: {n: 'Binance', u: b => [`https://data-api.binance.vision/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://api.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`]},
+  // 币安的主站网关会拒绝 Cloudflare 的服务器 IP（403），依次试：谷歌云节点、行情专用域名、主站
+  binance: {n: 'Binance', u: b => [`https://api-gcp.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://data-api.binance.vision/api/v3/depth?symbol=${b}USDT&limit=5000`, `https://api.binance.com/api/v3/depth?symbol=${b}USDT&limit=5000`]},
   okx: {n: 'OKX', u: b => [`https://www.okx.com/api/v5/market/books-full?instId=${b}-USDT&sz=5000`]},
   bybit: {n: 'Bybit', u: b => [`https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${b}USDT&limit=200`]},
   gate: {n: 'Gate', u: b => [`https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${b}_USDT&limit=1000`]},
@@ -915,8 +916,8 @@ async function obFetch(ex, b, ms){
   const urls = OB_EX[ex].u(b); let last = '';
   for(const u of urls){
     const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), ms || 8000);
-    try{ const r = await fetch(u, {signal: ctl.signal, headers: {'user-agent': 'Mozilla/5.0', accept: 'application/json'}}); clearTimeout(tm); if(r.ok) return {ok: true, r}; last = 'HTTP ' + r.status; }
-    catch(e){ clearTimeout(tm); last = e.name === 'AbortError' ? '超时' : e.message; }
+    try{ const r = await fetch(u, {signal: ctl.signal, headers: {'user-agent': 'Mozilla/5.0', accept: 'application/json'}}); clearTimeout(tm); if(r.ok) return {ok: true, r, host: new URL(u).host}; last = (last ? last + '；' : '') + new URL(u).host + ' HTTP ' + r.status; }
+    catch(e){ clearTimeout(tm); last = (last ? last + '；' : '') + new URL(u).host + ' ' + (e.name === 'AbortError' ? '超时' : e.message); }
   }
   return {ok: false, err: last};
 }
@@ -951,7 +952,7 @@ async function obRoute(req, env, p, url){
   const sym = String(url.searchParams.get('b') || 'BTC').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'BTC';
   if(p === '/ob/probe'){
     const w = rlHit('obp:' + ipOf(req), 20, 3600e3); if(w) return JR({ok: 0, err: '检查太频繁，稍后再试'}, 429);
-    const res = {}; await Promise.all(Object.keys(OB_EX).map(async ex => { const t0 = Date.now(), f = await obFetch(ex, sym, 8000); if(!f.ok){ res[ex] = {ok: 0, err: f.err}; return; } try{ const bk = obParse(ex, await f.r.json()); res[ex] = bk && bk.b.length ? {ok: 1, 档数: bk.b.length + bk.a.length, 买一: bk.b[0][0], 卖一: bk.a[0][0], 毫秒: Date.now() - t0} : {ok: 0, err: '无数据'}; }catch(e){ res[ex] = {ok: 0, err: '解析失败'}; } }));
+    const res = {}; await Promise.all(Object.keys(OB_EX).map(async ex => { const t0 = Date.now(), f = await obFetch(ex, sym, 8000); if(!f.ok){ res[ex] = {ok: 0, err: f.err}; return; } try{ const bk = obParse(ex, await f.r.json()); res[ex] = bk && bk.b.length ? {ok: 1, 档数: bk.b.length + bk.a.length, 买一: bk.b[0][0], 卖一: bk.a[0][0], 毫秒: Date.now() - t0, 地址: f.host} : {ok: 0, err: '无数据'}; }catch(e){ res[ex] = {ok: 0, err: '解析失败'}; } }));
     let db = null, last = null, rows = 0, list = null; try{ db = await obDb(env); if(db){ last = await obCfg(db, 'last'); list = await obList(db); const r = await db.prepare('SELECT COUNT(*) AS n FROM ob').first(); rows = r ? r.n : 0; } }catch(e){ db = null; last = {err: e.message}; }
     return JR({品种: sym, 交易所: res, 数据库: db ? '已连接' : '未配置（第二步再配）', 历史名单: list, 已存快照: rows, 最近一次定时采样: last ? Object.assign({}, last, {距今秒: last.at ? Math.round((Date.now() - last.at) / 1000) : null}) : '还没有（定时任务未配置或未运行）'});
   }
