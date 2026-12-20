@@ -188,6 +188,7 @@ const otpUrl = (key,rec) => `otpauth://totp/${encodeURIComponent('看盘')}:${en
 export default {
   async fetch(req,env){
     const url=new URL(req.url), p=url.pathname;
+    if(p.startsWith('/ob/')) return obRoute(req, env, p, url);   // 挂单热力自带跨域预检（要放行 x-wl-tk 头），必须在通用 OPTIONS 之前
     if(req.method==='OPTIONS') return J({ok:true});
     const readJSON = async () => { try{ return await req.json(); }catch(e){ return {}; } };
     try{
