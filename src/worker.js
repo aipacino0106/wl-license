@@ -318,8 +318,11 @@ table{width:100%;border-collapse:collapse;margin-top:6px;font-size:12.5px}th,td{
 <div id="login" class="card"><div class="row"><input id="pass" type="password" placeholder="管理密码" style="flex:1"><button onclick="login()">进入</button></div><div class="mini" id="lmsg" style="margin-top:8px"></div></div>
 <div id="panel" style="display:none">
   <h2>生成新密钥</h2>
-  <div class="row"><select id="gch"><option value="pc">电脑版密钥</option><option value="m">手机版密钥</option></select><select id="dur"><option value="7d">7 天</option><option value="1m" selected>1 个月</option><option value="3m">3 个月</option><option value="6m">6 个月</option><option value="1y">1 年</option><option value="perm">永久</option></select>
-    <input id="label" placeholder="备注（可选，如 客户A）" style="flex:1"><button onclick="gen()">生成密钥</button></div>
+  <div class="row"><select id="dur"><option value="7d">7 天</option><option value="1m" selected>1 个月</option><option value="3m">3 个月</option><option value="6m">6 个月</option><option value="1y">1 年</option><option value="perm">永久</option></select>
+    <input id="label" placeholder="备注（可选，如 客户A）" style="flex:1"></div>
+  <div class="row" style="margin-top:8px"><button style="flex:1;min-width:150px;padding:13px 11px" onclick="gen('pc',true)">生成电脑版发货包</button><button style="flex:1;min-width:150px;padding:13px 11px" onclick="gen('m',true)">生成手机版发货包</button></div>
+  <div class="row" style="margin-top:8px"><button class="gh" style="font-size:12px;padding:5px 10px" onclick="gen('pc')">只生成电脑版密钥</button><button class="gh" style="font-size:12px;padding:5px 10px" onclick="gen('m')">只生成手机版密钥</button></div>
+  <label class="mini" style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="keyin" checked style="margin:0">把授权密钥也放进压缩包（取消勾选则单独发，更安全）</label>
   <div id="genOut"></div>
 
   <h2>应用版本（上传新版本后，用户下次打开自动更新；电脑版、手机版各保留最近 5 个版本，可一键回滚）</h2>
@@ -347,8 +350,44 @@ async function login(){PASS=document.getElementById('pass').value;const r=await 
 function fmt(ts){return ts?new Date(ts).toLocaleString('zh-CN',{hour12:false}):'—';}
 function qrCard(title,key,secret,otpauth,note){return '<div class="row" style="align-items:flex-start;gap:18px"><div style="text-align:center"><div class="qr" data-otp="'+esc(otpauth)+'"></div><div class="mini" style="margin-top:6px">① 谷歌验证器扫这个</div></div><div style="text-align:center"><div class="qr" data-otp="'+esc('WLKEY:'+key)+'"></div><div class="mini" style="margin-top:6px">② 手机登录页「扫码」扫这个<br>自动填入授权密钥</div></div><div style="flex:1;min-width:220px"><div class="mini">'+title+'</div><div class="mono" style="font-size:18px;margin:4px 0 12px;user-select:all">'+esc(key)+'</div><div class="mini">谷歌验证器：扫左侧二维码，或手动输入种子</div><div class="mono" style="font-size:12px;word-break:break-all;user-select:all;margin-top:4px">'+esc(secret)+'</div><div class="mini" style="margin-top:10px">'+note+'</div></div></div>';}
 function drawQr(root){root.querySelectorAll('.qr[data-otp]').forEach(e=>{e.innerHTML='';new QRCode(e,{text:e.dataset.otp,width:150,height:150});});}
-async function gen(){const dur=document.getElementById('dur').value,label=document.getElementById('label').value,ch=document.getElementById('gch').value;const r=await api('gen',{dur,label,ch});if(!r.ok){alert(r.err);return;}
-  const o=document.getElementById('genOut');o.innerHTML='<div class="card">'+qrCard('授权密钥（发给用户）',r.key,r.secret,r.otpauth,(r.ch==='m'?'【手机版】':'【电脑版】')+'有效期 '+r.durLabel+'，用户首次输入密钥 + 验证码激活并绑定设备。'+(r.ch==='m'?'手机版每 7 天输一次验证码。':''))+'</div>';drawQr(o);list();}
+// ===== 一键发货包：密钥 + 谷歌验证二维码 + 使用说明（电脑版另带「看盘.html」），全部在你的浏览器里打包，不经过别的服务器 =====
+function crc32(u){let t=crc32.t;if(!t){t=crc32.t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}}let c=0xFFFFFFFF;for(let i=0;i<u.length;i++)c=t[(c^u[i])&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0;}
+function zipOf(files){const te=new TextEncoder(),parts=[],cen=[];let off=0;const d=new Date(),dt=((d.getFullYear()-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate(),tm=(d.getHours()<<11)|(d.getMinutes()<<5)|(d.getSeconds()>>1);
+  for(const f of files){const nm=te.encode(f.name),b=typeof f.data==='string'?te.encode(f.data):f.data,crc=crc32(b);
+    const h=new DataView(new ArrayBuffer(30));h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(10,tm,true);h.setUint16(12,dt,true);h.setUint32(14,crc,true);h.setUint32(18,b.length,true);h.setUint32(22,b.length,true);h.setUint16(26,nm.length,true);
+    const c=new DataView(new ArrayBuffer(46));c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x0800,true);c.setUint16(12,tm,true);c.setUint16(14,dt,true);c.setUint32(16,crc,true);c.setUint32(20,b.length,true);c.setUint32(24,b.length,true);c.setUint16(28,nm.length,true);c.setUint32(42,off,true);
+    parts.push(h.buffer,nm,b);cen.push(c.buffer,nm);off+=30+nm.length+b.length;}
+  let cl=0;cen.forEach(x=>cl+=x.byteLength);const e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cl,true);e.setUint32(16,off,true);
+  return new Blob(parts.concat(cen,[e.buffer]),{type:'application/zip'});}
+// 二维码画成带标题的大图（480 见方 + 白边），微信里长按也能识别
+function qrPng(text,title,sub){if(typeof QRCode==='undefined')throw new Error('二维码组件没有加载出来，请检查网络后刷新后台再试');const box=document.createElement('div');new QRCode(box,{text:text,width:480,height:480,correctLevel:QRCode.CorrectLevel.M});const q=box.querySelector('canvas');const c=document.createElement('canvas');c.width=600;c.height=700;const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,600,700);g.drawImage(q,60,60,480,480);g.fillStyle='#111';g.textAlign='center';g.font='600 30px system-ui,"PingFang SC","Microsoft YaHei",sans-serif';g.fillText(title,300,600);g.fillStyle='#666';g.font='22px system-ui,"PingFang SC","Microsoft YaHei",sans-serif';g.fillText(sub,300,642);return c.toDataURL('image/png');}
+const b64u=d=>Uint8Array.from(atob(d.split(',')[1]),c=>c.charCodeAt(0));
+function guideHtml(k,m,png,keyIn){const E=esc,li=a=>'<ol>'+a.map(x=>'<li>'+x+'</li>').join('')+'</ol>';
+  const auth='<h2>第 1 步 · 手机装谷歌验证器</h2>'+li(['在应用商店搜索 <b>Google Authenticator</b>（谷歌身份验证器）并安装。','打开后点「+」→「扫描二维码」，扫下面这张。','加好后会显示 6 位数字，每 30 秒换一次，登录时要用。'])+'<div class="q"><img alt="谷歌验证器二维码" src="'+png+'"></div><p class="s">不方便扫码：点「+」→「输入设置密钥」，账号填「看盘」，密钥填：</p><div class="k sm">'+E(k.secret)+'</div>';
+  const key=keyIn?'<div class="k">'+E(k.key)+'</div>':'<p class="w">授权密钥会单独发给你，不在这个包里。</p>';
+  const use=m?'<h2>第 2 步 · 手机打开看盘</h2>'+li(['先连好 VPN。','苹果用 <b>Safari</b>、安卓用 <b>Chrome</b> 打开：<div class="k sm">'+E(SERVER)+'/m/</div>','把它添加到主屏幕：苹果点分享按钮 →「添加到主屏幕」；安卓点右上角菜单 →「添加到主屏幕」。','<b>从主屏幕的图标打开</b>，再填授权密钥和 6 位验证码。'])
+    :'<h2>第 2 步 · 电脑打开看盘</h2>'+li(['先<b>解压</b>这个压缩包，不要在压缩包里直接双击。','把「看盘.html」放到一个固定的位置，比如桌面。<b>以后不要移动、改名</b>。','先连好 VPN，再用 <b>Edge</b> 或 <b>Chrome</b> 打开它（右键 → 打开方式）。以后一直用同一个浏览器。','填授权密钥和 6 位验证码，点「激活 / 登录」。第一次会下载程序，稍等几秒。']);
+  return '<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>看盘 · 使用说明</title><style>body{margin:0;background:#f5f6f8;color:#1b2230;font:16px/1.7 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}main{max-width:640px;margin:0 auto;padding:28px 20px 48px}h1{font-size:24px;margin:0}h2{font-size:18px;margin:32px 0 8px}ol,ul{padding-left:22px;margin:8px 0}li{margin:6px 0}.s{color:#5b6472;font-size:14px;margin:8px 0}.k{font:600 20px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#fff;border:1px solid #dfe3ea;border-radius:12px;padding:12px 16px;margin:8px 0;word-break:break-all;user-select:all;-webkit-user-select:all}.k.sm{font-size:15px;font-weight:500}.q{text-align:center;margin:12px 0}.q img{width:260px;border-radius:12px;border:1px solid #dfe3ea}.w{background:#fff4e0;border-radius:12px;padding:12px 16px;margin:12px 0}</style></head><body><main><h1>看盘 · 使用说明</h1><p class="s">'+(m?'手机版':'电脑版')+' · 有效期 '+E(k.durLabel)+(k.dur==='perm'?'':'（从第一次登录算起）')+'</p>'+auth+use+'<h2>你的授权密钥</h2>'+key+'<h2>以后使用</h2><ul><li>'+(m?'7 天':'72 小时')+'内打开不用再输验证码；超过后只需要再输一次 6 位数字。</li><li>程序会自动更新，不用重新安装。</li><li>必须联网，一般需要开着 VPN。</li></ul><h2>请注意</h2><ul><li><b>一个密钥只能用在一台设备</b>。换设备、换浏览器前，先联系发给你的人解绑。</li><li><b>记账数据只存在你自己的设备里</b>。清除浏览器数据、'+(m?'删除主屏幕图标':'移动或改名「看盘.html」')+'都可能让数据丢失，请定期在软件里导出备份。</li><li>接 Gate 时，API 只开<b>只读</b>权限，不要开交易和提币。</li><li>信号和回测只供参考，不是投资建议。</li><li>这个包里有你的登录凭证，不要转发给别人；登录成功后可以把压缩包删掉。</li></ul></main></body></html>';}
+async function packFiles(k,keyIn){const m=k.ch==='m',png=qrPng(k.otpauth,'谷歌验证器扫这个','看盘 · 登录验证码');
+  const files=[{name:'1-先看我-使用说明.html',data:guideHtml(k,m,png,keyIn)},{name:'2-谷歌验证器二维码.png',data:b64u(png)}];
+  if(keyIn){files.push({name:'3-授权密钥.txt',data:'\uFEFF看盘 '+(m?'手机版':'电脑版')+' 授权密钥\r\n\r\n'+k.key+'\r\n\r\n有效期：'+k.durLabel+(k.dur==='perm'?'':'（从第一次登录算起）')+'\r\n'+(m?'打开网址：'+SERVER+'/m/\r\n':'')+'一个密钥只能用在一台设备，请不要转发。\r\n'});
+    if(m)files.push({name:'4-登录页扫码填密钥.png',data:b64u(qrPng('WLKEY:'+k.key,'登录页点「扫码」扫这个','自动填入授权密钥'))});}
+  if(!m){const r=await fetch(SERVER+'/loader');if(!r.ok)throw new Error('取不到「看盘.html」，请稍后再试');files.push({name:'看盘.html',data:await r.text()});}
+  return files;}
+function saveBlob(b,n){const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=n;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);}
+async function pack(k,host){host.innerHTML='<div class="mini">正在打包…</div>';
+  try{const ck=document.getElementById('keyin'),keyIn=!ck||ck.checked,name='看盘-'+(k.ch==='m'?'手机版':'电脑版')+'-'+(String(k.label||'').replace(/[^\u4e00-\u9fa5A-Za-z0-9._ -]/g,'').trim()||k.key.slice(0,4))+'.zip';
+    const files=await packFiles(k,keyIn),blob=zipOf(files),file=new File([blob],name,{type:'application/zip'});
+    let can=false;try{can=!!(navigator.canShare&&navigator.canShare({files:[file]}));}catch(e){}
+    host.innerHTML='<div class="card" style="border-color:#24507f"><div><b>发货包好了</b>　<span class="mini">'+esc(name)+' · '+Math.max(1,Math.round(blob.size/1024))+' KB</span></div><div class="mini" style="margin:6px 0 10px">里面有：'+files.map(f=>esc(f.name)).join('、')+(keyIn?'<br><span class="warn">密钥和验证码二维码都在包里，拿到的人就能激活，请只私发给本人。</span>':'<br><span class="warn">密钥没有放进包里，记得单独发给对方。</span>')+'</div><div class="row"></div></div>';
+    const row=host.querySelector('.row'),mk=(t,c,fn)=>{const b=document.createElement('button');b.className=c;b.textContent=t;b.onclick=fn;row.appendChild(b);};
+    if(can)mk('发送给对方','',async()=>{try{await navigator.share({files:[file]});}catch(e){if(e.name!=='AbortError')saveBlob(blob,name);}});
+    mk('保存压缩包',can?'gh':'',()=>saveBlob(blob,name));
+    if(!keyIn)mk('复制密钥','gh',async()=>{try{await navigator.clipboard.writeText(k.key);}catch(e){prompt('长按复制密钥',k.key);}});
+  }catch(e){host.innerHTML='<div class="card"><span class="warn">打包失败：'+esc(e.message)+'</span></div>';}}
+function showPack(k){const b=document.getElementById('mbox');b.innerHTML='<div id="pkh"></div><div style="text-align:right;margin-top:12px"><button class="gh" onclick="document.getElementById(\'mask\').style.display=\'none\'">关闭</button></div>';document.getElementById('mask').style.display='flex';return pack(k,document.getElementById('pkh'));}
+async function gen(ch,zip){const dur=document.getElementById('dur').value,label=document.getElementById('label').value;document.getElementById('genOut').innerHTML='<div class="card mini">正在生成…</div>';const r=await api('gen',{dur,label,ch});if(!r.ok){document.getElementById('genOut').innerHTML='';alert(r.err);return;}
+  const o=document.getElementById('genOut');o.innerHTML='<div class="card">'+qrCard('授权密钥（发给用户）',r.key,r.secret,r.otpauth,(r.ch==='m'?'【手机版】':'【电脑版】')+'有效期 '+r.durLabel+'，用户首次输入密钥 + 验证码激活并绑定设备。'+(r.ch==='m'?'手机版每 7 天输一次验证码。':''))+'</div>';drawQr(o);if(zip){const h=document.createElement('div');o.insertBefore(h,o.firstChild);await pack({key:r.key,secret:r.secret,otpauth:r.otpauth,dur:r.dur,durLabel:r.durLabel,ch:r.ch,label},h);}list();}
 function showQr(k){const b=document.getElementById('mbox');b.innerHTML=qrCard('授权密钥'+(k.label?'（'+esc(k.label)+'）':''),k.key,k.secret,k.otpauth,'用户换手机、验证器丢失时，让他重新扫这个二维码即可（密钥和设备绑定不变）。')+'<div style="text-align:right;margin-top:12px"><button class="gh" onclick="document.getElementById(\'mask\').style.display=\'none\'">关闭</button></div>';drawQr(b);document.getElementById('mask').style.display='flex';}
 async function list(){const r=await api('list');if(r.ok)render(r);}
 function renderVer(ch,m){
@@ -369,6 +408,7 @@ function render(r){
     tr.innerHTML='<td class="mono" style="user-select:all">'+esc(k.key)+'</td><td class=mini>'+(k.ch==='m'?'手机':'电脑')+'</td><td>'+esc(k.durLabel)+'</td><td><span class="tag '+k.state+'">'+({unused:'未使用',active:'使用中',expired:'已到期',revoked:'已吊销'})[k.state]+'</span></td><td class=mini>'+(k.exp?fmt(k.exp):(k.dur==='perm'?'永久':'—'))+'</td><td class="mini mono">'+esc(k.device||'—')+'</td><td class=mini>'+esc(k.label||'')+'</td><td class=row></td>';
     const cell=tr.lastChild;
     const mk=(t,cls,fn)=>{const b=document.createElement('button');b.className=cls;b.textContent=t;b.onclick=fn;cell.appendChild(b);};
+    if(k.state==='unused'||k.state==='active') mk('打包','act',()=>showPack(k));
     mk('二维码','act',()=>showQr(k));
     if(k.device) mk('解绑设备','act',async()=>{if(confirm('解绑后该密钥可在新设备重新激活'))await api('unbind',{key:k.key}).then(list);});
     mk(k.state==='revoked'?'恢复':'吊销','act',async()=>{await api('revoke',{key:k.key,on:k.state!=='revoked'}).then(list);});
