@@ -186,7 +186,7 @@ async function handleSync(env,action,body){
 const otpUrl = (key,rec) => `otpauth://totp/${encodeURIComponent('看盘')}:${encodeURIComponent(rec.label||key)}?secret=${rec.secret}&issuer=${encodeURIComponent('看盘')}&period=30&digits=6`;
 
 export default {
-  async fetch(req,env){
+  async fetch(req,env,ctx){
     const url=new URL(req.url), p=url.pathname;
     if(p.startsWith('/ob/')) return obRoute(req, env, p, url);   // 挂单热力自带跨域预检（要放行 x-wl-tk 头），必须在通用 OPTIONS 之前
     if(req.method==='OPTIONS') return J({ok:true});
@@ -211,7 +211,7 @@ export default {
       if(p==='/ai'&&req.method==='POST'){ const w = rlHit('ai:'+ipOf(req), 120, 3600e3); if(w) return TOO(w); return aiRelay(req, env); }   // 研报「AI 撰写」：转发到白名单里的 AI 服务商（Key 由用户本机提供，服务器不保存）
       if(p==='/rs'||p.startsWith('/rs/')) return rsRoute(req, env, p, url);
       if(p.startsWith('/ob/')) return obRoute(req, env, p, url);   // 挂单热力：多交易所现货订单簿（实时转发 + 7 天历史）   // 研报分享链接：上传 PDF 得到一个 24 小时有效的链接
-      if(p.startsWith('/fd/')){ const w = rlHit('fd:'+ipOf(req), 120, 60e3); if(w) return TOO(w); return fdRoute(p,url); }   // 研报 B 档数据：ETF 资金流 / CFTC 持仓 / 国内仓单
+      if(p.startsWith('/fd/')){ const w = rlHit('fd:'+ipOf(req), 120, 60e3); if(w) return TOO(w); return fdRoute(p,url,ctx); }   // 研报 B 档数据：ETF 资金流 / CFTC 持仓 / 国内仓单
       if(p.startsWith('/tv/')||p.startsWith('/cn/')){ if(req.method==='OPTIONS') return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET','access-control-max-age':'86400'}}); { const w = rlHit('tv:'+ipOf(req), 1500, 60e3); if(w) return TOO(w); } return tvRoute(p,url); }   // 看盘实时行情走这里（多图 + 弹出窗口 + 同一 Wi-Fi 下的手机共用一个 IP），只防恶意刷量，正常使用远远碰不到
       return J({ok:false,err:'not found'},404);
     }catch(e){ return J({ok:false,err:'服务器错误：'+e.message},500); }
@@ -882,17 +882,38 @@ async function fdX(h){
     if(!u&&a.screen_name&&a.screen_name.toLowerCase()===h.toLowerCase()) u={n:a.screen_name,name:a.name||a.screen_name,av:a.avatar_url||''};
     const m=s.media||{}, ph=(m.photos||[])[0], vd=(m.videos||[])[0], q=s.quote&&s.quote.author?{n:s.quote.author.screen_name,name:s.quote.author.name,x:cut(s.quote.text).slice(0,400)}:null;
     const tr=s.translation&&s.translation.text&&s.translation.text!==s.text?cut(s.translation.text):'';
-    L.push({id:String(s.id),url:s.url||('https://x.com/'+(a.screen_name||h)+'/status/'+s.id),t:ms(s.created_timestamp)||Date.parse(s.created_at)||0,x:cut(s.text),tr,a:{n:a.screen_name||h,name:a.name||'',av:a.avatar_url||''},rt:s.reposted_by?{n:s.reposted_by.screen_name,name:s.reposted_by.name}:null,re:!!s.replying_to,img:ph?ph.url:vd?vd.thumbnail_url||'':'',vid:!ph&&!!vd,q,lk:+s.likes||0,rp:+s.reposts||0,vw:+s.views||0});
+    L.push({lg:s.lang||'',id:String(s.id),url:s.url||('https://x.com/'+(a.screen_name||h)+'/status/'+s.id),t:ms(s.created_timestamp)||Date.parse(s.created_at)||0,x:cut(s.text),tr,a:{n:a.screen_name||h,name:a.name||'',av:a.avatar_url||''},rt:s.reposted_by?{n:s.reposted_by.screen_name,name:s.reposted_by.name}:null,re:!!s.replying_to,img:ph?ph.url:vd?vd.thumbnail_url||'':'',vid:!ph&&!!vd,q,lk:+s.likes||0,rp:+s.reposts||0,vw:+s.views||0});
   }
   return {u,L};
 }
-async function fdRoute(p,url){
+// 单条翻译（v462）：时间线接口不带译文，按帖子单独翻。先用 fxtwitter 单帖接口的译文，没有再用 Google 翻译；结果缓存 7 天，所有人共用
+async function fdXt(id){
+  let x='';
+  try{ const r=await fetch('https://api.fxtwitter.com/2/status/'+id+'?lang=zh-cn',{headers:{'user-agent':'wl-license/1.0 (kanpan reader)','accept':'application/json'}}); if(r.ok){ const j=await r.json(), s=j.status||j.tweet||{}; x=String(s.text||''); const t=s.translation&&s.translation.text; if(t&&t!==x) return {tr:String(t).slice(0,2000),by:'x'}; } }catch(e){}
+  if(!x) throw new Error('取不到原文');
+  const q=x.replace(/https?:\/\/\S+/g,'\u2063').slice(0,1500), g=await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q='+encodeURIComponent(q),{headers:{'user-agent':'wl-license/1.0'}});
+  if(!g.ok) throw new Error('翻译服务返回 '+g.status);
+  const a=await g.json(), src=a&&a[2]||''; if(/^zh/i.test(src)) return {tr:'',by:'',zh:1};
+  let tr=(a&&a[0]||[]).map(s=>s&&s[0]||'').join(''); const U=x.match(/https?:\/\/\S+/g)||[]; let i=0; tr=tr.replace(/\s?\u2063\s?/g,()=>' '+(U[i++]||'')+' ').trim();
+  return {tr:tr.slice(0,2000),by:'g'};
+}
+// 先给旧的、后台再更新（v463）：5 分钟内直接用；超过 5 分钟、2 天以内先返回旧的，同时在后台重新取，下一个人拿到新的
+async function fdSwr(key,fresh,fn,ctx){
+  const c=caches.default, ck=new Request('https://fd.cache/swr/'+encodeURIComponent(key));
+  const put=async()=>{ const v=await fn(); try{ await c.put(ck,new Response(JSON.stringify({at:Date.now(),v}),{headers:{'content-type':'application/json','cache-control':'max-age=172800'}})); }catch(e){} return v; };
+  let h=null; try{ const r=await c.match(ck); if(r) h=await r.json(); }catch(e){}
+  if(h&&h.v){ if(Date.now()-h.at<fresh*1000) return h.v; if(ctx&&ctx.waitUntil){ ctx.waitUntil(put().catch(()=>{})); return Object.assign({},h.v,{stale:1}); } try{ return await put(); }catch(e){ return h.v; } }
+  return put();
+}
+async function fdRoute(p,url,ctx){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, R=(o,s)=>new Response(JSON.stringify(o),{status:s||200,headers:H});
   try{
     if(p==='/fd/etf'){ const a=(url.searchParams.get('a')||'btc').toLowerCase(); return R(Object.assign({ok:1},await fdCached('etf-'+a,1800,()=>fdEtf(a)))); }
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
-    if(p==='/fd/x'){ const h=(url.searchParams.get('h')||'').replace(/^@/,''); if(!/^[A-Za-z0-9_]{1,15}$/.test(h)) return R({ok:0,err:'账号格式不对'},400); return R(Object.assign({ok:1,h},await fdCached('x-'+h.toLowerCase(),300,()=>fdX(h)))); }
+    if(p==='/fd/xt'){ const ids=(url.searchParams.get('ids')||url.searchParams.get('id')||'').split(',').filter(x=>/^\d{2,20}$/.test(x)).slice(0,8); if(!ids.length) return R({ok:0,err:'帖子编号不对'},400);   // 一次最多 8 条，并行翻（每条最多 4 个子请求，免费版上限 50）
+      const d={}; await Promise.all(ids.map(id=>fdCached('xt-'+id,604800,()=>fdXt(id)).then(v=>{ d[id]=v.tr||''; }).catch(()=>{}))); return R({ok:1,d}); }
+    if(p==='/fd/x'){ const h=(url.searchParams.get('h')||'').replace(/^@/,''); if(!/^[A-Za-z0-9_]{1,15}$/.test(h)) return R({ok:0,err:'账号格式不对'},400); return R(Object.assign({ok:1,h},await fdSwr('x-'+h.toLowerCase(),300,()=>fdX(h),ctx))); }
     return R({ok:0,err:'not found'},404);
   }catch(e){ return R({ok:0,err:e.message},502); }
 }
