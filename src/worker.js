@@ -870,12 +870,29 @@ async function fdInv(names){
       out[raw]=d.length?{name:hit.n,rows:d}:{err:'暂无仓单数据'}; }catch(e){ out[raw]={err:e.message}; } }
   return out;
 }
+// ===== X 动态（v461）：经 fxtwitter 公开接口取某个账号最近的帖子；不用任何 X 账号，不存储，只在边缘缓存 5 分钟（所有人共用），每次只取一个账号以控制 CPU =====
+async function fdX(h){
+  const r=await fetch('https://api.fxtwitter.com/2/profile/'+h+'/statuses?count=20&lang=zh-cn',{headers:{'user-agent':'wl-license/1.0 (kanpan reader)','accept':'application/json'}});
+  if(r.status===404) return {u:null,L:[],err:'账号不存在或没有公开帖子'};
+  if(!r.ok) throw new Error('X 动态来源返回 '+r.status);
+  const j=await r.json(), L=[]; let u=null;
+  const ms=v=>{ v=+v; return v<1e12?v*1000:v; }, cut=s=>String(s||'').slice(0,1200);
+  for(const s of (j.results||[])){
+    if(!s||s.type==='thread'||!s.id) continue; const a=s.author||{};
+    if(!u&&a.screen_name&&a.screen_name.toLowerCase()===h.toLowerCase()) u={n:a.screen_name,name:a.name||a.screen_name,av:a.avatar_url||''};
+    const m=s.media||{}, ph=(m.photos||[])[0], vd=(m.videos||[])[0], q=s.quote&&s.quote.author?{n:s.quote.author.screen_name,name:s.quote.author.name,x:cut(s.quote.text).slice(0,400)}:null;
+    const tr=s.translation&&s.translation.text&&s.translation.text!==s.text?cut(s.translation.text):'';
+    L.push({id:String(s.id),url:s.url||('https://x.com/'+(a.screen_name||h)+'/status/'+s.id),t:ms(s.created_timestamp)||Date.parse(s.created_at)||0,x:cut(s.text),tr,a:{n:a.screen_name||h,name:a.name||'',av:a.avatar_url||''},rt:s.reposted_by?{n:s.reposted_by.screen_name,name:s.reposted_by.name}:null,re:!!s.replying_to,img:ph?ph.url:vd?vd.thumbnail_url||'':'',vid:!ph&&!!vd,q,lk:+s.likes||0,rp:+s.reposts||0,vw:+s.views||0});
+  }
+  return {u,L};
+}
 async function fdRoute(p,url){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, R=(o,s)=>new Response(JSON.stringify(o),{status:s||200,headers:H});
   try{
     if(p==='/fd/etf'){ const a=(url.searchParams.get('a')||'btc').toLowerCase(); return R(Object.assign({ok:1},await fdCached('etf-'+a,1800,()=>fdEtf(a)))); }
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
+    if(p==='/fd/x'){ const h=(url.searchParams.get('h')||'').replace(/^@/,''); if(!/^[A-Za-z0-9_]{1,15}$/.test(h)) return R({ok:0,err:'账号格式不对'},400); return R(Object.assign({ok:1,h},await fdCached('x-'+h.toLowerCase(),300,()=>fdX(h)))); }
     return R({ok:0,err:'not found'},404);
   }catch(e){ return R({ok:0,err:e.message},502); }
 }
