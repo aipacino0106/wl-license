@@ -1007,6 +1007,11 @@ async function fdK(url){
   let r; try{ r=await fetch(u,{headers:{accept:'application/json'},cf:{cacheTtlByStatus:{'200-299':60,'400-599':0},cacheEverything:true}}); }catch(e){ return bad('交易所连接失败',502); }
   return new Response(r.body,{status:r.status,headers:H});
 }
+// 全部 U 本位合约的现价、24 小时涨跌、资金费率（v467「机会」用），只留三个数，缓存 30 秒
+async function fdFt(){
+  const r=await fetch('https://api.gateio.ws/api/v4/futures/usdt/tickers',{headers:{accept:'application/json'}}); if(!r.ok) throw new Error('Gate 返回 '+r.status);
+  const j=await r.json(), m={}; if(!Array.isArray(j)) throw new Error('Gate 返回格式不对'); for(const x of j) if(/^[A-Z0-9]{1,20}_USDT$/.test(x.contract||'')) m[x.contract.slice(0,-5)]=[+x.last,+x.change_percentage,+x.funding_rate]; return m;
+}
 // 双币低买报价（v466）：代取 Gate 公开的产品列表，只留 [挂钩价, 年化, 到期, 截止申购, 最少投入]
 async function fdDual(c){
   const r=await fetch('https://api.gateio.ws/api/v4/earn/dual/investment_plan?coin='+c+'&type=put&quote_currency=USDT',{headers:{accept:'application/json'}}); if(!r.ok) throw new Error('Gate 返回 '+r.status);
@@ -1019,6 +1024,7 @@ async function fdRoute(p,url,ctx){
     if(p==='/fd/etf'){ const a=(url.searchParams.get('a')||'btc').toLowerCase(); return R(Object.assign({ok:1},await fdCached('etf-'+a,1800,()=>fdEtf(a)))); }
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
+    if(p==='/fd/ft') return R({ok:1,m:await fdCached('ft',30,fdFt)});
     if(p==='/fd/dual'){ const c=(url.searchParams.get('c')||'').toUpperCase(); if(!/^[A-Z0-9]{1,12}$/.test(c)) return R({ok:0,err:'币种不对'},400); return R(Object.assign({ok:1},await fdCached('dual-'+c,60,()=>fdDual(c)))); }
     if(p==='/fd/xt'){ const ids=(url.searchParams.get('ids')||url.searchParams.get('id')||'').split(',').filter(x=>/^\d{2,20}$/.test(x)).slice(0,8); if(!ids.length) return R({ok:0,err:'帖子编号不对'},400);   // 一次最多 8 条，并行翻（每条最多 4 个子请求，免费版上限 50）
       const d={}; await Promise.all(ids.map(id=>fdCached('xt-'+id,604800,()=>fdXt(id)).then(v=>{ d[id]=v.tr||''; }).catch(()=>{}))); return R({ok:1,d}); }
