@@ -535,6 +535,7 @@ const MLOADER_HTML = String.raw`<!DOCTYPE html>
 <meta name="theme-color" content="#0f1115">
 <meta name="format-detection" content="telephone=no">
 <title>加密看盘</title>
+<script>(function(){try{if(!(/iP(hone|od)/.test(navigator.userAgent)&&navigator.standalone===true)||localStorage.getItem('wl-notall')==='1')return;var d=document.documentElement;d.style.setProperty('--scrh',Math.max(screen.width,screen.height)+'px');d.classList.add('tall');}catch(e){}})();</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -543,6 +544,7 @@ const MLOADER_HTML = String.raw`<!DOCTYPE html>
 :root{--bg:#0b0d12;--tx:#eceef2;--mu:#8b93a1;--ac:#6f97ff;--ac2:#8b7bff;--card:rgba(24,27,35,.62);--in:rgba(255,255,255,.05);--ln:rgba(255,255,255,.07);--lnf:rgba(111,151,255,.65);--dn:#ff6b6b;--up:#34c38f;--o1:#3d6dff;--o2:#8b5cf6;--o3:#13b5d8}
 :root.light{--bg:#eef1f7;--tx:#0f172a;--mu:#64748b;--ac:#2f6bff;--ac2:#6d5cff;--card:rgba(255,255,255,.72);--in:rgba(15,23,42,.045);--ln:rgba(15,23,42,.08);--lnf:rgba(47,107,255,.6);--dn:#e5484d;--o1:#7aa2ff;--o2:#b9a7ff;--o3:#7ad7ee}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+@media(orientation:portrait){html.tall{min-height:var(--scrh)!important;overflow:visible!important}html.tall body{overflow:visible!important}html.tall #lg{bottom:auto!important;height:var(--scrh)}}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;-webkit-text-size-adjust:100%;overflow:hidden}
 .amb{position:fixed;inset:-20%;pointer-events:none;filter:blur(70px);opacity:.55}
 .amb i{position:absolute;border-radius:50%;animation:drift 18s ease-in-out infinite alternate;will-change:transform}
