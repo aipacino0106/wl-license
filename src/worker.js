@@ -1012,6 +1012,15 @@ async function fdFt(){
   const r=await fetch('https://api.gateio.ws/api/v4/futures/usdt/tickers',{headers:{accept:'application/json'}}); if(!r.ok) throw new Error('Gate 返回 '+r.status);
   const j=await r.json(), m={}; if(!Array.isArray(j)) throw new Error('Gate 返回格式不对'); for(const x of j) if(/^[A-Z0-9]{1,20}_USDT$/.test(x.contract||'')) m[x.contract.slice(0,-5)]=[+x.last,+x.change_percentage,+x.funding_rate]; return m;
 }
+// 美元流动性（v471）：FRED 公开 CSV（不用密钥），取美联储总资产、财政部账户（百万美元）和隔夜逆回购（十亿美元），按周三对齐，统一成十亿美元，存 6 小时
+async function fdFred(id,from){
+  const r=await fetch('https://fred.stlouisfed.org/graph/fredgraph.csv?id='+id+'&cosd='+from,{headers:{accept:'text/csv,*/*'}}); if(!r.ok) throw new Error('美联储数据返回 '+r.status);
+  const L=(await r.text()).trim().split(/\r?\n/).slice(1).map(x=>x.split(',')).filter(x=>/^\d{4}-\d\d-\d\d$/.test(x[0])&&x[1]&&isFinite(+x[1])).map(x=>[x[0],+x[1]]); if(L.length<20) throw new Error('美联储数据格式不对'); return L;
+}
+async function fdLiq(){
+  const from=new Date(Date.now()-5.4*365.25*864e5).toISOString().slice(0,10), [W,T,V]=await Promise.all(['WALCL','WTREGEN','RRPONTSYD'].map(x=>fdFred(x,from))), g=new Map(T), L=[]; let j=0, last=null;
+  for(const [d,w] of W){ while(j<V.length&&V[j][0]<=d) last=V[j++][1]; if(g.has(d)&&last!==null) L.push([d,+(w/1000).toFixed(2),+(g.get(d)/1000).toFixed(2),last]); } if(L.length<20) throw new Error('美联储数据对不齐'); return {L};
+}
 // 双币低买报价（v466）：代取 Gate 公开的产品列表，只留 [挂钩价, 年化, 到期, 截止申购, 最少投入]
 async function fdDual(c){
   const r=await fetch('https://api.gateio.ws/api/v4/earn/dual/investment_plan?coin='+c+'&type=put&quote_currency=USDT',{headers:{accept:'application/json'}}); if(!r.ok) throw new Error('Gate 返回 '+r.status);
@@ -1024,6 +1033,7 @@ async function fdRoute(p,url,ctx){
     if(p==='/fd/etf'){ const a=(url.searchParams.get('a')||'btc').toLowerCase(); return R(Object.assign({ok:1},await fdCached('etf-'+a,1800,()=>fdEtf(a)))); }
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
+    if(p==='/fd/liq') return R(Object.assign({ok:1},await fdSwr('liq1',21600,fdLiq,ctx)));
     if(p==='/fd/ft') return R({ok:1,m:await fdCached('ft',30,fdFt)});
     if(p==='/fd/dual'){ const c=(url.searchParams.get('c')||'').toUpperCase(); if(!/^[A-Z0-9]{1,12}$/.test(c)) return R({ok:0,err:'币种不对'},400); return R(Object.assign({ok:1},await fdCached('dual-'+c,60,()=>fdDual(c)))); }
     if(p==='/fd/xt'){ const ids=(url.searchParams.get('ids')||url.searchParams.get('id')||'').split(',').filter(x=>/^\d{2,20}$/.test(x)).slice(0,8); if(!ids.length) return R({ok:0,err:'帖子编号不对'},400);   // 一次最多 8 条，并行翻（每条最多 4 个子请求，免费版上限 50）
