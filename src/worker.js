@@ -535,7 +535,9 @@ const MLOADER_HTML = String.raw`<!DOCTYPE html>
 <meta name="theme-color" content="#0f1115">
 <meta name="format-detection" content="telephone=no">
 <title>加密看盘</title>
-<script>(function(){try{if(!(/iP(hone|od)/.test(navigator.userAgent)&&navigator.standalone===true)||localStorage.getItem('wl-notall')==='1')return;var d=document.documentElement;d.style.setProperty('--scrh',Math.max(screen.width,screen.height)+'px');d.classList.add('tall');}catch(e){}})();</script>
+<script>(function(){try{if(!(/iP(hone|od)/.test(navigator.userAgent)&&navigator.standalone===true)||localStorage.getItem('wl-notall')==='1')return;var d=document.documentElement;d.style.setProperty('--scrh',Math.max(screen.width,screen.height)+'px');d.classList.add('tall');}catch(e){}})();
+/* 已登录：底色直接用程序上次的底色，图标只在加载超过半秒时才出现，前后接成一个画面 */
+(function(){try{var L=localStorage,b=JSON.parse(L.getItem('wl-bootbg')||'null'),d=document.documentElement;if(!L.getItem('wlm-token')||!L.getItem('wlm-ck')||Date.now()>=+(L.getItem('wlm-texp')||0)||!b)return;d.classList.add('fast');d.style.setProperty('--fb',b[0]);d.style.setProperty('--fi',b[1]);}catch(e){}})();</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -631,6 +633,8 @@ h1{font-size:26px;line-height:1.2;margin:0;font-weight:700;letter-spacing:.3px}
 .sp{display:inline-block;width:14px;height:14px;border:2px solid var(--ac);border-top-color:transparent;border-radius:50%;animation:s .7s linear infinite;vertical-align:-2px;margin-right:6px}@keyframes s{to{transform:rotate(360deg)}}
 #boot{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;color:var(--mu);font-size:13px}
 #boot img{width:64px;height:64px;border-radius:16px;animation:breathe 1.6s ease-in-out infinite}
+#boot{animation:bootlate .3s .5s ease-out both}@keyframes bootlate{from{opacity:0}}
+html.fast{background:var(--fi),var(--fb)!important;background-attachment:fixed!important}html.fast body{background:none!important}html.fast .amb,html.fast .grain{display:none}
 @keyframes breathe{50%{transform:scale(.94);opacity:.75}}
 @media (max-height:640px){.hero{margin-bottom:14px}.logo{width:56px;height:56px;margin-bottom:10px}h1{font-size:22px}}
 </style></head>
@@ -679,7 +683,7 @@ function bg(have){return post('/api/session',{token:LS.getItem('wlm-token'),devi
   if(r.dead) return wipe(r.err).then(function(){location.reload();});
   if(r.need){ LS.removeItem('wlm-token'); LS.removeItem('wlm-texp'); }
 }).catch(function(){});}
-function showForm(h,err){var bt=$('boot');if(!bt.hidden){bt.classList.add('gone');setTimeout(function(){bt.hidden=true;},460);}$('lg').classList.remove('pre');if(h)$('hint').textContent=h;var m=LS.getItem('wlm-msg');if(err||m){$('msg').className='msg e';$('msg').textContent=err||m;LS.removeItem('wlm-msg');}
+function showForm(h,err){var bt=$('boot');if(!bt.hidden){bt.classList.add('gone');setTimeout(function(){bt.hidden=true;},460);}$('lg').classList.remove('pre');document.documentElement.classList.remove('fast');if(h)$('hint').textContent=h;var m=LS.getItem('wlm-msg');if(err||m){$('msg').className='msg e';$('msg').textContent=err||m;LS.removeItem('wlm-msg');}
   var sk=LS.getItem('wlm-key');if(sk){$('key').value=sk;setTimeout(function(){$('code').focus();},450);} paintOtp(); tick();}
 function fmtKey(v){v=v.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);return v.replace(/(.{4})(?=.)/g,'$1-');}
 function paintOtp(){var v=$('code').value.replace(/\D/g,'').slice(0,6),c=$('otp').children,f=document.activeElement===$('code');for(var i=0;i<6;i++){var e=c[i],ch=v[i]||'';if(e._v!==ch){e._v=ch;e.innerHTML=ch?'<b>'+ch+'</b>':'';}e.className=(ch?'f':'')+(f&&i===Math.min(v.length,5)&&v.length<6?' cur':'');}}
