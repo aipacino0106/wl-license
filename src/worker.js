@@ -543,11 +543,11 @@ const MLOADER_HTML = String.raw`<!DOCTYPE html>
 <style>
 :root{--bg:#0b0d12;--tx:#eceef2;--mu:#8b93a1;--ac:#6f97ff;--ac2:#8b7bff;--card:rgba(24,27,35,.62);--in:rgba(255,255,255,.05);--ln:rgba(255,255,255,.07);--lnf:rgba(111,151,255,.65);--dn:#ff6b6b;--up:#34c38f;--o1:#3d6dff;--o2:#8b5cf6;--o3:#13b5d8}
 :root.light{--bg:#eef1f7;--tx:#0f172a;--mu:#64748b;--ac:#2f6bff;--ac2:#6d5cff;--card:rgba(255,255,255,.72);--in:rgba(15,23,42,.045);--ln:rgba(15,23,42,.08);--lnf:rgba(47,107,255,.6);--dn:#e5484d;--o1:#7aa2ff;--o2:#b9a7ff;--o3:#7ad7ee}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}[hidden]{display:none!important}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}#boot[hidden]{display:none!important}
+/* 登录框启动时照样排版、只是看不见：整个不渲染时 iPhone 会一直白屏到程序打开 */
+#lg.pre{opacity:.002;pointer-events:none}
 @media(orientation:portrait){html.tall{min-height:var(--scrh)!important;overflow:visible!important}html.tall body{overflow:visible!important}html.tall #lg{bottom:auto!important;height:var(--scrh)}}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;-webkit-text-size-adjust:100%;overflow:hidden}
-/* iPhone：页面「内容太少」时系统会一直压着不显示（白屏）。.vne 是看不见的整屏图形和文字，只为了让加载页第一时间显示出来 */
-.vne{position:fixed;inset:0;pointer-events:none;z-index:-1;overflow:hidden}.vne p{position:absolute;inset:0;margin:0;color:transparent;font-size:12px;line-height:1.4;-webkit-user-select:none;user-select:none}
 .amb{position:fixed;inset:-20%;pointer-events:none;filter:blur(70px);opacity:.55}
 .amb i{position:absolute;border-radius:50%;animation:drift 18s ease-in-out infinite alternate;will-change:transform}
 .amb{animation:ambin 1.6s cubic-bezier(.16,1,.3,1) both}
@@ -634,9 +634,8 @@ h1{font-size:26px;line-height:1.2;margin:0;font-weight:700;letter-spacing:.3px}
 @media (max-height:640px){.hero{margin-bottom:14px}.logo{width:56px;height:56px;margin-bottom:10px}h1{font-size:22px}}
 </style></head>
 <body><div class="amb"><i></i><i></i><i></i></div><div class="grain"></div>
-<div id="boot"><img src="__ICON__" alt="" width="64" height="64"><span id="bootT"></span></div>
-<div class="vne" aria-hidden="true"><svg width="100%" height="100%" viewBox="0 0 10 10" preserveAspectRatio="none"><rect width="10" height="10" fill="#000" opacity=".004"/></svg><p>__VNE__</p></div>
-<div id="lg" hidden>
+<div id="boot"><img src="apple-touch-icon.png" alt="" onerror="this.remove()"><span id="bootT"></span></div>
+<div id="lg" class="pre">
 <div class="hero"><img class="logo" src="apple-touch-icon.png" alt="" onerror="this.remove()"><h1>欢迎回来</h1><p class="p" id="hint">输入授权密钥与谷歌验证器上的 6 位验证码，7 天内无需重复验证</p></div>
 <div class="card"><div id="form">
 <div class="lb"><b>授权密钥</b></div>
@@ -667,14 +666,19 @@ function cached(){var ck=LS.getItem('wlm-ck'),cid=LS.getItem('wlm-ckid');if(!ck)
   return IDB.get('app').then(function(c){if(!c||c.id!==cid)return null;return aesKey(ck).then(function(k){return crypto.subtle.decrypt({name:'AES-GCM',iv:c.iv},k,c.data);}).then(function(b){return {id:c.id,app:new TextDecoder().decode(b)};});}).catch(function(){return null;});}
 function fetchApp(r){var tk=r.tk;var p=tk?Promise.resolve(tk):post('/api/session',{token:LS.getItem('wlm-token'),device:devId(),have:''}).then(function(x){return x.tk;});
   return p.then(function(tk){return fetch(SERVER+'/api/app?tk='+encodeURIComponent(tk));}).then(function(res){if(!res.ok)throw new Error('下载失败 HTTP '+res.status);return res.text();}).then(function(app){return saveApp(r.id,r.ck,app).then(function(){return app;});});}
-function run(app){document.open();document.write(app);document.close();}
+// 开场计时：存在本机，「我的 → 关于」里能看到，用来查白屏慢在哪一步
+var OT={v:'__LV__',js:Math.round(performance.now())};
+function otSave(){try{var n=performance.getEntriesByType('navigation')[0]||{},f=performance.getEntriesByType('paint').filter(function(x){return x.name==='first-contentful-paint';})[0];OT.sw=Math.round(n.workerStart||0);OT.res=Math.round(n.responseStart||0);OT.end=Math.round(n.responseEnd||0);OT.fcp=f?Math.round(f.startTime):0;OT.run=Math.round(performance.now());OT.at=Date.now();var L=JSON.parse(LS.getItem('wl-open-t')||'[]');L.unshift(OT);LS.setItem('wl-open-t',JSON.stringify(L.slice(0,5)));}catch(e){}}
+requestAnimationFrame(function(){requestAnimationFrame(function(){OT.raf=Math.round(performance.now());});});
+function run(app){var go=function(){if(go.d)return;go.d=1;otSave();document.open();document.write(app);document.close();};if(OT.raf||document.hidden){go();return;}   // 加载页还没画出来就换掉，中间会是一段白屏：先等它显示
+  requestAnimationFrame(function(){requestAnimationFrame(function(){setTimeout(go,0);});});setTimeout(go,300);}
 function wipe(msg){['wlm-token','wlm-texp','wlm-ck','wlm-ckid'].forEach(function(k){LS.removeItem(k);});if(msg)LS.setItem('wlm-msg',msg);return IDB.del('app');}
 function bg(have){return post('/api/session',{token:LS.getItem('wlm-token'),device:devId(),have:have}).then(function(r){
   if(r.ok){ if(r.need&&r.id) return fetchApp(r); return; }
   if(r.dead) return wipe(r.err).then(function(){location.reload();});
   if(r.need){ LS.removeItem('wlm-token'); LS.removeItem('wlm-texp'); }
 }).catch(function(){});}
-function showForm(h,err){var bt=$('boot');if(!bt.hidden){bt.classList.add('gone');setTimeout(function(){bt.hidden=true;},460);}$('lg').hidden=false;if(h)$('hint').textContent=h;var m=LS.getItem('wlm-msg');if(err||m){$('msg').className='msg e';$('msg').textContent=err||m;LS.removeItem('wlm-msg');}
+function showForm(h,err){var bt=$('boot');if(!bt.hidden){bt.classList.add('gone');setTimeout(function(){bt.hidden=true;},460);}$('lg').classList.remove('pre');if(h)$('hint').textContent=h;var m=LS.getItem('wlm-msg');if(err||m){$('msg').className='msg e';$('msg').textContent=err||m;LS.removeItem('wlm-msg');}
   var sk=LS.getItem('wlm-key');if(sk){$('key').value=sk;setTimeout(function(){$('code').focus();},450);} paintOtp(); tick();}
 function fmtKey(v){v=v.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);return v.replace(/(.{4})(?=.)/g,'$1-');}
 function paintOtp(){var v=$('code').value.replace(/\D/g,'').slice(0,6),c=$('otp').children,f=document.activeElement===$('code');for(var i=0;i<6;i++){var e=c[i],ch=v[i]||'';if(e._v!==ch){e._v=ch;e.innerHTML=ch?'<b>'+ch+'</b>':'';}e.className=(ch?'f':'')+(f&&i===Math.min(v.length,5)&&v.length<6?' cur':'');}}
@@ -748,7 +752,7 @@ const M_ICONS = {"apple-touch-icon.png": "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAA
 const M_MANIFEST = "{\n \"name\": \"\u52a0\u5bc6\u770b\u76d8\",\n \"short_name\": \"\u770b\u76d8\",\n \"id\": \"./\",\n \"start_url\": \"./\",\n \"scope\": \"./\",\n \"display\": \"standalone\",\n \"orientation\": \"any\",\n \"background_color\": \"#0f1115\",\n \"theme_color\": \"#0f1115\",\n \"lang\": \"zh-CN\",\n \"icons\": [\n  {\n   \"src\": \"icon-192.png\",\n   \"sizes\": \"192x192\",\n   \"type\": \"image/png\"\n  },\n  {\n   \"src\": \"icon-512.png\",\n   \"sizes\": \"512x512\",\n   \"type\": \"image/png\"\n  },\n  {\n   \"src\": \"icon-maskable-512.png\",\n   \"sizes\": \"512x512\",\n   \"type\": \"image/png\",\n   \"purpose\": \"maskable\"\n  }\n ]\n}";
 const M_SW = "// \u624b\u673a\u7248\u5165\u53e3\u7684\u79bb\u7ebf\u5916\u58f3\uff08\u7531\u6388\u6743\u670d\u52a1\u5668\u5728 /m/ \u4e0b\u63d0\u4f9b\uff09\uff1a\u5165\u53e3\u9875\u4e0e\u56fe\u6807\u8d70\u7f13\u5b58\u79d2\u5f00\uff0c\u63a5\u53e3\u59cb\u7ec8\u8d70\u7f51\u7edc\nconst V = 'wl-m-__VER__';\nconst SHELL = ['./', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];\nconst clean = r => (r && r.redirected) ? r.blob().then(b => new Response(b, {status: 200, statusText: 'OK', headers: r.headers})) : Promise.resolve(r);\nself.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => Promise.all(SHELL.map(u => fetch(u, {cache: 'no-store'}).then(clean).then(r => r && r.ok ? c.put(u, r) : null).catch(() => null)))).then(() => self.skipWaiting())); });\nself.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim())); });\nself.addEventListener('fetch', e => {\n  const u = new URL(e.request.url);\n  if(e.request.method !== 'GET' || u.origin !== location.origin || !u.pathname.startsWith('/m/')) return;\n  if(e.request.mode === 'navigate'){\n    const net = fetch(e.request).then(clean).then(r => { if(r.ok){ const c = r.clone(); caches.open(V).then(x => x.put('./', c)); } return r; });\n    e.respondWith(caches.match('./').then(hit => hit ? clean(hit) : net).catch(() => net));\n    e.waitUntil(net.catch(() => {}));\n    return;\n  }\n  e.respondWith(caches.match(e.request).then(hit => hit ? clean(hit) : fetch(e.request).then(clean)));\n});\nself.addEventListener('notificationclick', e => {\n  e.notification.close(); const id = (e.notification.data || {}).id;\n  e.waitUntil(self.clients.matchAll({type: 'window', includeUncontrolled: true}).then(cs => { const c = cs[0]; if(c){ c.postMessage({type: 'open-news', id}); return c.focus(); } return self.clients.openWindow('./#news-' + (id || '')); }));\n});\n";
 const M_VER = (() => { let h = 0; const t = M_SW + MLOADER_HTML; for(let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36); })();
-const mldr = o => MLOADER_HTML.replace(/__SERVER__/g, o).replace('__ICON__', () => 'data:image/png;base64,' + M_ICONS['apple-touch-icon.png']).replace('__VNE__', '正在打开加密看盘'.repeat(40));
+const mldr = o => MLOADER_HTML.replace(/__SERVER__/g, o).replace('__LV__', M_VER);
 function b64bytes(b){ const s = atob(b), u = new Uint8Array(s.length); for(let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
 function mobileRoute(p, url){
   if(p === '/m') return Response.redirect(url.origin + '/m/', 301);
