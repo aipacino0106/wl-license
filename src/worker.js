@@ -1086,6 +1086,28 @@ const BNX = {
     return o;
   }
 };
+// Deribit 期权报价（公开接口，免密钥）压成 {S:[[到期秒,[[行权价,波动率%]…]]…]}；网页和 worker 用同一份（v480）
+const IVP = {
+  M: {JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11},
+  s(j){
+    const E = new Map(), now = Date.now() / 1000;
+    for(const o of (j && j.result) || []){ const m = /^[A-Z]+-(\d{1,2})([A-Z]{3})(\d\d)-(\d+(?:d\d+)?)-P$/.exec(o.instrument_name || ''), iv = +o.mark_iv, u = +o.underlying_price; if(!m || !(iv > 0) || iv > 400) continue; const t = Date.UTC(2000 + +m[3], IVP.M[m[2]], +m[1], 8) / 1000, k = +m[4].replace('d', '.'); if(t < now + 1800 || t > now + 100 * 86400 || u > 0 && (k < u * .5 || k > u * 1.35)) continue; if(!E.has(t)) E.set(t, []); E.get(t).push([k, iv]); }
+    return [...E].filter(x => x[1].length > 2).sort((a, b) => a[0] - b[0]).map(x => [x[0], x[1].sort((a, b) => a[0] - b[0])]);
+  },
+  // 近一年每天的波动率指数收盘
+  d: j => ((j && j.result && j.result.data) || []).map(r => +r[4]).filter(v => v > 0),
+  u: (c, n) => ['https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=' + c + '&kind=option', 'https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=' + c + '&start_timestamp=' + (n - 365 * 864e5) + '&end_timestamp=' + n + '&resolution=1D'],
+  async all(c, g){ const U = IVP.u(c, Date.now()), [a, b] = await Promise.all([g(U[0]), g(U[1]).catch(() => null)]), S = IVP.s(a); if(!S.length) throw new Error('Deribit 没有返回期权报价'); return {S, D: IVP.d(b)}; }
+};
+const fdJ=async(u,ms)=>{ const c=new AbortController(), t=setTimeout(()=>c.abort(),ms||9000); try{ const r=await fetch(u,{headers:{accept:'application/json','user-agent':'wl-license/1.0'},signal:c.signal}); if(!r.ok) throw new Error(u.split('/')[2]+' 返回 '+r.status); return await r.json(); } finally { clearTimeout(t); } };
+// Coinbase 溢价（v480）：BTC 美元价 ÷（Gate 的 USDT 价 × USDT 美元价）− 1，按小时算再按北京时间的天平均；最后一项是近 24 小时
+async function fdCbp(){
+  const H=3600, now=Math.floor(Date.now()/36e5)*H, iso=t=>new Date(t*1000).toISOString(), cb=async p=>{ const m=new Map(), A=await Promise.all([0,1,2].map(i=>fdJ('https://api.exchange.coinbase.com/products/'+p+'/candles?granularity=3600&start='+iso(now-(i+1)*299*H)+'&end='+iso(now-i*299*H)))); A.flat().forEach(r=>{ if(+r[4]>0) m.set(+r[0],+r[4]); }); return m; };
+  const [b,u,g]=await Promise.all([cb('BTC-USD'),cb('USDT-USD'),fdJ('https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=BTC_USDT&interval=1h&limit=900')]);
+  const P=[]; let lu=0; for(const r of g.map(x=>[+x[0],+x[2]]).sort((x,y)=>x[0]-y[0])){ if(u.has(r[0])) lu=u.get(r[0]); if(r[0]<now&&r[1]>0&&lu&&b.has(r[0])) P.push([r[0],(b.get(r[0])/(r[1]*lu)-1)*100]); }
+  if(P.length<72) throw new Error('溢价数据不够'); const M=new Map(); P.forEach(([t,v])=>{ if(Math.abs(v)>5) return; const d=Math.floor((t+28800)/86400), o=M.get(d)||[0,0]; o[0]+=v; o[1]++; M.set(d,o); });
+  const L=[...M].filter(x=>x[1][1]>=12).map(([d,o])=>[d,+(o[0]/o[1]).toFixed(4)]), z=P.slice(-24), td=Math.floor((Date.now()/1000+28800)/86400), l=[td,+(z.reduce((t,x)=>t+x[1],0)/z.length).toFixed(4)]; if(L.length&&L[L.length-1][0]===td) L[L.length-1]=l; else L.push(l); return {L};
+}
 async function fdBn(k){
   const g=async u=>{ const c=new AbortController(), t=setTimeout(()=>c.abort(),7000); try{ const r=await fetch(u,{headers:{accept:'application/json'},signal:c.signal}); if(!r.ok) throw new Error(u.split('/')[2]+' 返回 '+r.status); return await r.json(); } finally { clearTimeout(t); } };
   let e1; try{ return {d:await BNX[k+'M'](g)}; }catch(e){ e1=e; }
@@ -1098,6 +1120,8 @@ async function fdRoute(p,url,ctx){
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
     if(p==='/fd/liq') return R(Object.assign({ok:1},await fdSwr('liq2',21600,fdLiq,ctx)));
+    if(p==='/fd/iv'){ const c=(url.searchParams.get('c')||'').toUpperCase(); if(c!=='BTC'&&c!=='ETH') return R({ok:0,err:'只有 BTC 和 ETH 有期权报价'},400); return R(Object.assign({ok:1},await fdCached('iv-'+c,300,()=>IVP.all(c,u=>fdJ(u))))); }   // 期权波动率（v480）
+    if(p==='/fd/cbp') return R(Object.assign({ok:1},await fdCached('cbp',1200,fdCbp)));
     if(p==='/fd/bn'){ const k=url.searchParams.get('k')==='hash'?'hash':'btc'; return R(Object.assign({ok:1},await fdCached('bn-'+k,k==='hash'?300:60,()=>fdBn(k)))); }   // 比特币网络 / 算力（v476）
     if(p==='/fd/ft') return R({ok:1,m:await fdCached('ft',30,fdFt)});
     if(p==='/fd/dual'){ const c=(url.searchParams.get('c')||'').toUpperCase(); if(!/^[A-Z0-9]{1,12}$/.test(c)) return R({ok:0,err:'币种不对'},400); return R(Object.assign({ok:1},await fdCached('dual-'+c,60,()=>fdDual(c)))); }
