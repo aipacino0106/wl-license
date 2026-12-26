@@ -637,6 +637,9 @@ h1{font-size:26px;line-height:1.2;margin:0;font-weight:700;letter-spacing:.3px}
 #boot img{width:64px;height:64px;border-radius:16px;animation:breathe 1.6s ease-in-out infinite}
 #boot{animation:bootlate .3s .5s ease-out both}@keyframes bootlate{from{opacity:0}}
 html.fast{background:var(--fi),var(--fb)!important;background-attachment:fixed!important}html.fast body{background:none!important}html.fast .amb,html.fast .grain{display:none}
+/* 已登录：看不见的登录界面不画毛玻璃、模糊、阴影和动画，第一帧更快；要登录时摘掉 fast 就都回来 */
+html.fast #lg :is(*,*::before,*::after),html.fast :is(.scx,.scb2){animation:none!important;transition:none!important;filter:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;box-shadow:none!important;will-change:auto!important}
+html.fast #lg .card{background:none!important}
 @keyframes breathe{50%{transform:scale(.94);opacity:.75}}
 @media (max-height:640px){.hero{margin-bottom:14px}.logo{width:56px;height:56px;margin-bottom:10px}h1{font-size:22px}}
 </style></head>
@@ -658,7 +661,7 @@ html.fast{background:var(--fi),var(--fb)!important;background-attachment:fixed!i
 (function(){
 var STAGE='', SERVER='__SERVER__', CH='m', LS=localStorage, $=function(id){return document.getElementById(id);};
 try{ if(LS.getItem('app-theme')==='light') document.documentElement.classList.add('light'); }catch(e){}
-if('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(function(){});
+function swReg(){if('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(function(){});}
 function devId(){var d=LS.getItem('wlm-dev');if(!d){d=(crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random());LS.setItem('wlm-dev',d);}return d;}
 function post(path,body){body=body||{};body.ch=CH;var ctl=('AbortController' in window)?new AbortController():null;var t=setTimeout(function(){ctl&&ctl.abort();},15000);
   return fetch(SERVER+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:ctl?ctl.signal:undefined}).then(function(r){return r.text().then(function(t){try{return JSON.parse(t);}catch(e){throw new Error('服务器返回异常 HTTP '+r.status+' '+t.slice(0,60));}});}).finally(function(){clearTimeout(t);});}
@@ -750,7 +753,9 @@ $('scf').onchange=function(e){var f=e.target.files&&e.target.files[0];e.target.v
     var done=function(t){if(!(t&&scanHit(t)))$('sct').innerHTML='图片里没有识别到二维码<small>换一张清晰的截图再试</small>';};
     if(SC.det){SC.det.detect(cv).then(function(rs){done(rs&&rs[0]&&rs[0].rawValue);}).catch(function(){done(window.jsQR?decodeCanvas(cv):'');});}else done(decodeCanvas(cv));};
   if(SC.det||window.jsQR)go();else loadJsQR().then(go).catch(function(){$('sct').innerHTML='无法加载识别组件<small>请检查网络后重试</small>';});};img.src=URL.createObjectURL(f);};
-boot();
+/* 已登录：先让底色上屏，再去读程序（最多等 0.05 秒） */
+function start(){if(start.d)return;start.d=1;boot();setTimeout(swReg,0);}
+if(document.documentElement.classList.contains('fast')&&!document.hidden){requestAnimationFrame(function(){setTimeout(start,0);});setTimeout(start,50);}else start();
 })();
 </script></body></html>`;
 
