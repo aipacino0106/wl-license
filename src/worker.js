@@ -1045,6 +1045,41 @@ async function fdDual(c){
   const j=await r.json(); if(!Array.isArray(j)) throw new Error('Gate 返回格式不对');
   return {L:j.filter(o=>(!o.type||o.type==='put')&&String(o.exercise_currency||'').toUpperCase()===c&&String(o.status||'ONGOING')==='ONGOING').slice(0,1500).map(o=>[+o.exercise_price,+o.apy_display,+o.delivery_time,+o.end_time||0,+o.min_amount||0])};
 }
+// 比特币网络 / 算力（v476）：mempool.space 不通时换 Blockstream、blockchain.info；缺哪一项只空哪一项。网页和 worker 用同一份
+const BNX = {
+  ok: p => p.then(v => v, () => null),
+  async btcM(g){
+    const u = 'https://mempool.space/api', [f, m, h] = await Promise.all([g(u + '/v1/fees/recommended'), BNX.ok(g(u + '/mempool')), BNX.ok(g(u + '/blocks/tip/height'))]);
+    if(!f || !(+f.halfHourFee > 0)) throw new Error('数据为空');
+    return {f: [+f.fastestFee, +f.halfHourFee, +f.hourFee, +f.minimumFee], n: m && +m.count, vs: m && +m.vsize, h: +h || null, s: 'mempool.space'};
+  },
+  async btcB(g){
+    const u = 'https://blockstream.info/api', [f, m, h] = await Promise.all([g(u + '/fee-estimates'), BNX.ok(g(u + '/mempool')), BNX.ok(g(u + '/blocks/tip/height'))]);
+    const r = k => Math.max(.1, Math.round(+f[k] * 10) / 10); if(!f || !(+f[3] > 0) || !(+f[6] > 0)) throw new Error('数据为空');
+    return {f: [r(+f[1] > 0 ? 1 : 2) || r(3), r(3), r(6), +f[1008] > 0 ? r(1008) : r(6)], n: m && +m.count, vs: m && +m.vsize, h: +h || null, s: 'Blockstream'};
+  },
+  async hashM(g){
+    const u = 'https://mempool.space/api/v1', [r, d] = await Promise.all([g(u + '/mining/hashrate/1m'), g(u + '/difficulty-adjustment')]);
+    const v = (r.hashrates || []).map(x => x.avgHashrate / 1e18), cur = (r.currentHashrate || 0) / 1e18; if(!(cur > 0)) throw new Error('数据为空');
+    return {v, cur, adj: +d.difficultyChange, rem: +d.remainingBlocks, eta: +d.estimatedRetargetDate || null, pr: +d.progressPercent || 0, s: 'mempool.space'};
+  },
+  async hashB(g){
+    const u = 'https://blockstream.info/api', [c, h] = await Promise.all([g('https://api.blockchain.info/charts/hash-rate?timespan=30days&format=json&cors=true'), BNX.ok(g(u + '/blocks/tip/height'))]);
+    const v = (c.values || []).map(x => +x.y / 1e6).filter(x => x > 0); if(!v.length) throw new Error('数据为空');
+    const o = {v, cur: v[v.length - 1], adj: null, rem: null, eta: null, pr: 0, s: 'blockchain.info'};
+    if(+h > 0){   // 难度调整：本期第一个区块到现在的平均出块时间，对比 10 分钟
+      const n = h % 2016; o.rem = 2016 - n; o.pr = n / 2016 * 100;
+      const b = n > 5 && await BNX.ok(g(u + '/blocks/' + (h - n))), t = b && b[0] && b[0].height === h - n ? +b[0].timestamp : 0;
+      if(t > 0){ const avg = (Date.now() / 1000 - t) / n; o.adj = (Math.min(4, Math.max(.25, 600 / avg)) - 1) * 100; o.eta = Date.now() + o.rem * avg * 1000; }
+    }
+    return o;
+  }
+};
+async function fdBn(k){
+  const g=async u=>{ const c=new AbortController(), t=setTimeout(()=>c.abort(),7000); try{ const r=await fetch(u,{headers:{accept:'application/json'},signal:c.signal}); if(!r.ok) throw new Error(u.split('/')[2]+' 返回 '+r.status); return await r.json(); } finally { clearTimeout(t); } };
+  let e1; try{ return {d:await BNX[k+'M'](g)}; }catch(e){ e1=e; }
+  try{ return {d:await BNX[k+'B'](g)}; }catch(e2){ throw new Error(e1.message+'；'+e2.message); }
+}
 async function fdRoute(p,url,ctx){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, R=(o,s)=>new Response(JSON.stringify(o),{status:s||200,headers:H});
   try{
@@ -1052,6 +1087,7 @@ async function fdRoute(p,url,ctx){
     if(p==='/fd/cot'){ const cs=(url.searchParams.get('c')||'').toUpperCase().split(',').filter(Boolean).slice(0,8).sort(); return R({ok:1,d:await fdCached('cot-'+cs.join(','),21600,()=>fdCot(cs))}); }
     if(p==='/fd/inv'){ const ns=(url.searchParams.get('n')||'').split(',').map(s=>s.trim()).filter(Boolean).slice(0,12); return R({ok:1,d:await fdCached('inv-'+ns.join(','),3600,()=>fdInv(ns))}); }
     if(p==='/fd/liq') return R(Object.assign({ok:1},await fdSwr('liq2',21600,fdLiq,ctx)));
+    if(p==='/fd/bn'){ const k=url.searchParams.get('k')==='hash'?'hash':'btc'; return R(Object.assign({ok:1},await fdCached('bn-'+k,k==='hash'?300:60,()=>fdBn(k)))); }   // 比特币网络 / 算力（v476）
     if(p==='/fd/ft') return R({ok:1,m:await fdCached('ft',30,fdFt)});
     if(p==='/fd/dual'){ const c=(url.searchParams.get('c')||'').toUpperCase(); if(!/^[A-Z0-9]{1,12}$/.test(c)) return R({ok:0,err:'币种不对'},400); return R(Object.assign({ok:1},await fdCached('dual-'+c,60,()=>fdDual(c)))); }
     if(p==='/fd/xt'){ const ids=(url.searchParams.get('ids')||url.searchParams.get('id')||'').split(',').filter(x=>/^\d{2,20}$/.test(x)).slice(0,8); if(!ids.length) return R({ok:0,err:'帖子编号不对'},400);   // 一次最多 8 条，并行翻（每条最多 4 个子请求，免费版上限 50）
