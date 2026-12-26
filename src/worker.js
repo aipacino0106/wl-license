@@ -1048,6 +1048,7 @@ async function fdDual(c){
 // 比特币网络 / 算力（v476）：mempool.space 不通时换 Blockstream、blockchain.info；缺哪一项只空哪一项。网页和 worker 用同一份
 const BNX = {
   ok: p => p.then(v => v, () => null),
+  alt: (k, g) => k === 'btc' ? [BNX.btcB(g)] : [BNX.hashB(g), BNX.hashC(g, 'https://blockstream.info/api', 'Blockstream'), BNX.hashC(g, 'https://mempool.space/api', 'mempool.space')],
   async btcM(g){
     const u = 'https://mempool.space/api', [f, m, h] = await Promise.all([g(u + '/v1/fees/recommended'), BNX.ok(g(u + '/mempool')), BNX.ok(g(u + '/blocks/tip/height'))]);
     if(!f || !(+f.halfHourFee > 0)) throw new Error('数据为空');
@@ -1059,9 +1060,19 @@ const BNX = {
     return {f: [r(+f[1] > 0 ? 1 : 2) || r(3), r(3), r(6), +f[1008] > 0 ? r(1008) : r(6)], n: m && +m.count, vs: m && +m.vsize, h: +h || null, s: 'Blockstream'};
   },
   async hashM(g){
-    const u = 'https://mempool.space/api/v1', [r, d] = await Promise.all([g(u + '/mining/hashrate/1m'), g(u + '/difficulty-adjustment')]);
+    const u = 'https://mempool.space/api/v1', [r, d0] = await Promise.all([g(u + '/mining/hashrate/1m'), BNX.ok(g(u + '/difficulty-adjustment'))]), d = d0 || {};
     const v = (r.hashrates || []).map(x => x.avgHashrate / 1e18), cur = (r.currentHashrate || 0) / 1e18; if(!(cur > 0)) throw new Error('数据为空');
-    return {v, cur, adj: +d.difficultyChange, rem: +d.remainingBlocks, eta: +d.estimatedRetargetDate || null, pr: +d.progressPercent || 0, s: 'mempool.space'};
+    return {v, cur, adj: d0 ? +d.difficultyChange : null, rem: +d.remainingBlocks, eta: +d.estimatedRetargetDate || null, pr: +d.progressPercent || 0, s: 'mempool.space'};
+  },
+  // 算力专用接口都不通时，用最基本的区块数据自己算：难度 × 2^32 ÷ 实际出块时间；u 可以是 Blockstream 或 mempool.space（v478）
+  hs: {},
+  async hashC(g, u, s){
+    const h = +(await g(u + '/blocks/tip/height')); if(!(h > 800000)) throw new Error('数据为空');
+    const S = 504, top = h - h % S, ep = h - h % 2016, at = async n => BNX.hs[n] || (BNX.hs[n] = await g(u + '/blocks/' + n).then(b => { b = (b || []).find(x => x && x.height === n); if(!b || !(b.difficulty > 0)) throw new Error('数据为空'); return {t: +b.timestamp, d: +b.difficulty}; }));
+    const E0 = await at(ep), now = Date.now() / 1000, P = await Promise.all(Array.from({length: 9}, (_, i) => BNX.ok(at(top - (8 - i) * S))));
+    const v = []; for(let i = 1; i < 9; i++) if(P[i - 1] && P[i] && P[i].t > P[i - 1].t) v.push(P[i - 1].d * 4294967296 * S / (P[i].t - P[i - 1].t) / 1e18);
+    const n = h - ep, avg = n > 5 ? (now - E0.t) / n : 600, cur = n >= 144 || !v.length ? E0.d * 4294967296 / avg / 1e18 : v[v.length - 1]; if(!(cur > 0)) throw new Error('数据为空');
+    return {v, cur, adj: n > 5 ? (Math.min(4, Math.max(.25, 600 / avg)) - 1) * 100 : null, rem: 2016 - n, eta: Date.now() + (2016 - n) * avg * 1000, pr: n / 2016 * 100, s: s + ' 推算'};
   },
   async hashB(g){
     const u = 'https://blockstream.info/api', [c, h] = await Promise.all([g('https://api.blockchain.info/charts/hash-rate?timespan=30days&format=json&cors=true'), BNX.ok(g(u + '/blocks/tip/height'))]);
@@ -1078,7 +1089,7 @@ const BNX = {
 async function fdBn(k){
   const g=async u=>{ const c=new AbortController(), t=setTimeout(()=>c.abort(),7000); try{ const r=await fetch(u,{headers:{accept:'application/json'},signal:c.signal}); if(!r.ok) throw new Error(u.split('/')[2]+' 返回 '+r.status); return await r.json(); } finally { clearTimeout(t); } };
   let e1; try{ return {d:await BNX[k+'M'](g)}; }catch(e){ e1=e; }
-  try{ return {d:await BNX[k+'B'](g)}; }catch(e2){ throw new Error(e1.message+'；'+e2.message); }
+  try{ return {d:await Promise.any(BNX.alt(k,g))}; }catch(e2){ throw new Error([e1,...(e2.errors||[e2])].map(e=>e.message).join('；')); }
 }
 async function fdRoute(p,url,ctx){
   const H={'access-control-allow-origin':'*','content-type':'application/json;charset=utf-8','cache-control':'no-store'}, R=(o,s)=>new Response(JSON.stringify(o),{status:s||200,headers:H});
