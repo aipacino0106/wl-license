@@ -527,6 +527,8 @@ $('dlb').onclick=async()=>{try{const r=await fetch(SERVER+'/loader');if(!r.ok)th
 const MLOADER_HTML = String.raw`<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<script>/* 第一句就把底色定下来：样式还没读到的那一瞬，iPhone 会拿默认白底垫着，系统黑底淡出时就露成一下灰闪 */(function(){try{var L=localStorage,l=L.getItem('app-theme')==='light',b=null;try{b=JSON.parse(L.getItem('wl-bootbg')||'null');}catch(e){}if(l)document.querySelector('meta[name=color-scheme]').content='light';var s=document.createElement('style');s.id='bg0';s.textContent='html{background-color:'+(b&&b[0]||(l?'#eef1f7':'#0b0d12'))+'}';document.head.appendChild(s);}catch(e){}})();</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
